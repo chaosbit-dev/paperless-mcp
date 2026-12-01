@@ -228,7 +228,12 @@ def build_app(
             "Find documents by metadata and extracted values; all filters combine with AND. "
             "query is a full-text search; title matches part of the title; document_type, "
             "correspondent and tags are names from list_schema (a document must carry every "
-            "tag); created_from and created_to are inclusive YYYY-MM-DD dates. field_filters "
+            "tag); created_from and created_to are inclusive YYYY-MM-DD dates. For filing triage: "
+            "untyped (true) matches only documents with no document type, no_correspondent "
+            "(true) only those with no correspondent, added_from and added_to bound the date "
+            "added (inclusive YYYY-MM-DD), and without_tags excludes documents carrying any of "
+            "the named tags; untyped cannot be combined with document_type, query or "
+            "field_filters, nor no_correspondent with correspondent. field_filters "
             'is a list of {"field": <custom field name>, "op": <op>, "value": <value>} with op '
             "one of has_value, is_empty, equals, contains, gt, gte, lt, lte (no value for the "
             "first two). Returns total and one page of documents, newest first, or by "
@@ -247,6 +252,11 @@ def build_app(
         created_from: str | None = None,
         created_to: str | None = None,
         field_filters: list[dict[str, Any]] | None = None,
+        untyped: bool = False,
+        no_correspondent: bool = False,
+        added_from: str | None = None,
+        added_to: str | None = None,
+        without_tags: list[str] | None = None,
         limit: int = 25,
         page: int = 1,
     ) -> dict[str, Any]:
@@ -262,6 +272,11 @@ def build_app(
                 created_from=created_from,
                 created_to=created_to,
                 field_filters=field_filters,
+                untyped=untyped,
+                no_correspondent=no_correspondent,
+                added_from=added_from,
+                added_to=added_to,
+                without_tags=without_tags,
                 limit=limit,
                 page=page,
             ),
