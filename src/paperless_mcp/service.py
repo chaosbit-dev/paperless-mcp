@@ -49,12 +49,6 @@ def unknown_correspondent(correspondent_id: Any) -> str:
     return f"(correspondent {correspondent_id})"
 
 
-# @spec DACC-VAL-006
-def unknown_field(field_id: Any) -> str:
-    """Names a custom field the held list lacks, so its value is shown, not dropped."""
-    return f"(field {field_id})"
-
-
 def _correspondent_name(taxonomy: Taxonomy, correspondent_id: Any) -> str | None:
     """The correspondent's name, its id when the held list lacks it, None when unset."""
     if not correspondent_id:
@@ -269,6 +263,7 @@ class DocumentService:
 
     # -- shared -------------------------------------------------------------------------
 
+    # @spec DACC-VAL-004
     def _lookup_tables(
         self, *, refresh: bool
     ) -> tuple[Mapping[int, str], Mapping[int, CustomField]] | None:
@@ -278,6 +273,7 @@ class DocumentService:
             return None
         return cached[1], cached[2]
 
+    # @spec DACC-VAL-004
     async def _taxonomy(self, *, refresh: bool = False) -> Taxonomy:
         """Tags and document types are read every call: the privacy rules derive from them.
 
@@ -354,6 +350,7 @@ class DocumentService:
             },
         )
 
+    # @spec DACC-VAL-005
     async def _resolving[T](
         self, taxonomy: Taxonomy, resolve: Callable[[Taxonomy], T]
     ) -> tuple[Taxonomy, T]:
@@ -469,19 +466,23 @@ class DocumentService:
             out["values_withheld"] = withheld
         else:
             fields: dict[str, Any] = {}
+            unlisted: list[Any] = []
             for entry in doc.get("custom_fields") or []:
                 if _is_empty(entry.get("value")):
                     continue
                 field = taxonomy.fields.get(entry["field"])
                 if field is None:
-                    # @spec DACC-VAL-006: created after the held list; show it by id.
-                    name = unknown_field(entry["field"])
-                    fields[name] = cut(name, entry["value"])
+                    # @spec DACC-VAL-006: without its definition the value cannot be
+                    # formatted (DACC-VAL-001) or recognised as bookkeeping, so only the
+                    # id is returned.
+                    unlisted.append(entry["field"])
                     continue
                 if not detail and field.name.casefold() in BOOKKEEPING_FIELDS:
                     continue
                 fields[field.name] = cut(field.name, self._value(field, entry["value"]))
             out["fields"] = fields
+            if unlisted:
+                out["unlisted_fields"] = unlisted
             if detail:
                 out["notes"] = self._notes(doc, cut)
         if truncated:

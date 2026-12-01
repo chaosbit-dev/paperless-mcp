@@ -31,7 +31,8 @@ async def test_get_document_shows_unknown_ids_without_a_refetch(fake: FakePaperl
     fake.requests.clear()
     doc = await service.get_document(1)
     assert doc["correspondent"] == "(correspondent 3)"
-    assert doc["fields"]["(field 30)"] == "gold"
+    assert doc["unlisted_fields"] == [30]
+    assert "gold" not in str(doc)
     assert doc["fields"]["Provider"] == "Dr. Alpha"  # known fields render as before
     assert all(count(fake, p) == 0 for p in LOOKUPS)
 
@@ -47,8 +48,33 @@ async def test_unfiltered_search_shows_unknown_ids_without_a_refetch(
     result = await service.search_documents()
     doc = next(d for d in result["documents"] if d["id"] == 1)
     assert doc["correspondent"] == "(correspondent 3)"
-    assert doc["fields"]["(field 30)"] == "gold"
+    assert doc["unlisted_fields"] == [30]
     assert all(count(fake, p) == 0 for p in LOOKUPS)
+
+
+# @spec DACC-VAL-006, DACC-VAL-001
+async def test_an_unknown_monetary_or_bookkeeping_value_is_never_returned_raw(
+    fake: FakePaperless,
+) -> None:
+    """Without the definition the value cannot be formatted or recognised as bookkeeping."""
+    service = make(fake, Clock())
+    await service.search_documents()
+    fake.custom_fields[30] = ("Copay", "monetary")
+    fake.custom_fields[31] = ("Extraction Notes", "string")
+    fake.documents[0]["custom_fields"] += [
+        {"field": 30, "value": "USD15.00"},
+        {"field": 31, "value": "bookkeeping marker"},
+    ]
+    result = await service.search_documents()
+    doc = next(d for d in result["documents"] if d["id"] == 1)
+    assert doc["unlisted_fields"] == [30, 31]
+    assert "USD15.00" not in str(doc)
+    assert "bookkeeping marker" not in str(doc)
+
+
+async def test_no_unlisted_fields_key_when_every_field_is_known(fake: FakePaperless) -> None:
+    doc = await make(fake, Clock()).get_document(1)
+    assert "unlisted_fields" not in doc
 
 
 # @spec DACC-VAL-006
