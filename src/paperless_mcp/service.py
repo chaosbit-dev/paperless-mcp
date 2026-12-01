@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal, InvalidOperation
@@ -23,7 +24,7 @@ from paperless_mcp.errors import (
 from paperless_mcp.permissions import PRIVATE_TAG
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from paperless_mcp.paperless import PaperlessClient
 
@@ -31,6 +32,9 @@ NEEDS_REVIEW_TAG = "needs-review"
 EXTRACTOR_USERNAME = "jocasta-extractor"
 # The extractor's own bookkeeping: shown by get_document, left out of lists.
 BOOKKEEPING_FIELDS = frozenset({"extraction", "extraction retries"})
+
+# How long correspondents and custom fields are reused between calls.
+LOOKUP_TTL = 60.0
 
 MAX_LIMIT = 100
 MAX_STRING = 500
@@ -231,20 +235,46 @@ class DocumentService:
         *,
         ui_base_url: str,
         excluded_document_types: Sequence[str],
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._client = client
         self._ui = ui_base_url.rstrip("/")
         self._excluded = list(excluded_document_types)
+        self._clock = clock
+        # Per instance, so per identity: what each identity may see differs.
+        self._lookups: tuple[float, Mapping[int, str], Mapping[int, CustomField]] | None = None
 
     # -- shared -------------------------------------------------------------------------
 
-    async def _taxonomy(self) -> Taxonomy:
-        tags, types, correspondents, fields = await asyncio.gather(
-            self._client.list_all("/api/tags/"),
-            self._client.list_all("/api/document_types/"),
-            self._client.list_all("/api/correspondents/"),
-            self._client.list_all("/api/custom_fields/"),
-        )
+    def _lookup_tables(
+        self, *, refresh: bool
+    ) -> tuple[Mapping[int, str], Mapping[int, CustomField]] | None:
+        """The cached correspondents and custom fields, if still fresh and not refreshing."""
+        cached = self._lookups
+        if cached is None or refresh or self._clock() - cached[0] >= LOOKUP_TTL:
+            return None
+        return cached[1], cached[2]
+
+    async def _taxonomy(self, *, refresh: bool = False) -> Taxonomy:
+        """Tags and document types are read every call: the privacy rules derive from them.
+
+        Only correspondents and custom fields, which no rule reads, are reused for
+        `LOOKUP_TTL` seconds.
+        """
+        cached = self._lookup_tables(refresh=refresh)
+        if cached is None:
+            tags, types, correspondents, fields = await asyncio.gather(
+                self._client.list_all("/api/tags/"),
+                self._client.list_all("/api/document_types/"),
+                self._client.list_all("/api/correspondents/"),
+                self._client.list_all("/api/custom_fields/"),
+            )
+        else:
+            tags, types = await asyncio.gather(
+                self._client.list_all("/api/tags/"),
+                self._client.list_all("/api/document_types/"),
+            )
+            correspondents, fields = [], []
         tag_names = {int(t["id"]): str(t["name"]) for t in tags}
         type_names = {int(t["id"]): str(t["name"]) for t in types}
 
@@ -260,11 +290,31 @@ class DocumentService:
         missing = [n for n in self._excluded if not named(type_names, n)]
         if missing:
             raise ConfigError(f"Paperless has no document type named {missing[0]!r}.")
+        correspondent_names: Mapping[int, str]
+        custom_fields: Mapping[int, CustomField]
+        if cached is None:
+            correspondent_names, custom_fields = self._parse_lookups(correspondents, fields)
+            # Stored only once every fetch has succeeded and the rules checked out.
+            self._lookups = (self._clock(), correspondent_names, custom_fields)
+        else:
+            correspondent_names, custom_fields = cached
         return Taxonomy(
             tags=tag_names,
             document_types=type_names,
-            correspondents={int(c["id"]): str(c["name"]) for c in correspondents},
-            fields={
+            correspondents=correspondent_names,
+            fields=custom_fields,
+            private_tags=private_tags,
+            needs_review_tags=named(tag_names, NEEDS_REVIEW_TAG),
+            excluded_types=named(type_names, *self._excluded),
+        )
+
+    @staticmethod
+    def _parse_lookups(
+        correspondents: Sequence[Mapping[str, Any]], fields: Sequence[Mapping[str, Any]]
+    ) -> tuple[dict[int, str], dict[int, CustomField]]:
+        return (
+            {int(c["id"]): str(c["name"]) for c in correspondents},
+            {
                 int(f["id"]): CustomField(
                     id=int(f["id"]),
                     name=str(f["name"]),
@@ -277,10 +327,20 @@ class DocumentService:
                 )
                 for f in fields
             },
-            private_tags=private_tags,
-            needs_review_tags=named(tag_names, NEEDS_REVIEW_TAG),
-            excluded_types=named(type_names, *self._excluded),
         )
+
+    async def _resolving[T](
+        self, taxonomy: Taxonomy, resolve: Callable[[Taxonomy], T]
+    ) -> tuple[Taxonomy, T]:
+        """Resolve a correspondent or custom field name, refreshing the cache once on a miss.
+
+        Returns the taxonomy the name resolved in, so a newly created entry also renders.
+        """
+        try:
+            return taxonomy, resolve(taxonomy)
+        except UnknownName:
+            taxonomy = await self._taxonomy(refresh=True)
+            return taxonomy, resolve(taxonomy)
 
     # @spec DACC-RULE-001, DACC-RULE-002, DACC-RULE-004
     def _base(self, taxonomy: Taxonomy) -> Params:
@@ -410,7 +470,7 @@ class DocumentService:
 
     # @spec DACC-TOOL-002
     async def list_schema(self) -> dict[str, Any]:
-        taxonomy = await self._taxonomy()
+        taxonomy = await self._taxonomy(refresh=True)
         views = await self._client.list_all("/api/saved_views/")
         return {
             "document_types": sorted(
@@ -428,8 +488,9 @@ class DocumentService:
     # -- search_documents ---------------------------------------------------------------
 
     # @spec DACC-SRCH-006
-    @staticmethod
-    def _field_query(filters: Sequence[Mapping[str, Any]], taxonomy: Taxonomy) -> str:
+    async def _field_query(
+        self, filters: Sequence[Mapping[str, Any]], taxonomy: Taxonomy
+    ) -> tuple[Taxonomy, str]:
         clauses: list[list[Any]] = []
         for item in filters:
             if not isinstance(item, dict) or set(item) - {"field", "op", "value"}:
@@ -442,7 +503,7 @@ class DocumentService:
             name = item.get("field")
             if not isinstance(name, str):
                 raise InvalidArgument("Each field filter names a custom field.")
-            field = taxonomy.field(name)
+            taxonomy, field = await self._resolving(taxonomy, lambda t: t.field(name))  # noqa: B023
             if op in VALUELESS_OPS:
                 # `exists` would also match a field attached with no value.
                 clauses.append([field.id, "isnull", op == "is_empty"])
@@ -454,7 +515,7 @@ class DocumentService:
                 labels = {label.casefold(): ident for ident, label in field.options.items()}
                 value = labels.get(str(value).casefold(), value)
             clauses.append([field.id, FILTER_OPS[op], value])
-        return json.dumps(clauses[0] if len(clauses) == 1 else ["AND", clauses])
+        return taxonomy, json.dumps(clauses[0] if len(clauses) == 1 else ["AND", clauses])
 
     # @spec DACC-SRCH-007
     async def _metadata_only_matches(
@@ -499,21 +560,29 @@ class DocumentService:
         title = (title or "").strip() or None
 
         taxonomy = await self._taxonomy()
+        # Resolved first: a refresh on a miss replaces the taxonomy everything below uses.
+        correspondent_id: int | None = None
+        if correspondent is not None:
+            taxonomy, correspondent_id = await self._resolving(
+                taxonomy, lambda t: t.correspondent(correspondent)
+            )
+        field_query = None
+        if field_filters:
+            taxonomy, field_query = await self._field_query(field_filters, taxonomy)
         metadata = self._base(taxonomy)
         tag_ids = {taxonomy.tag(name) for name in tags or []}
         if tag_ids:
             metadata["tags__id__all"] = _ids(tag_ids)
         if document_type is not None:
             metadata["document_type__id__in"] = taxonomy.document_type(document_type)
-        if correspondent is not None:
-            metadata["correspondent__id__in"] = taxonomy.correspondent(correspondent)
+        if correspondent_id is not None:
+            metadata["correspondent__id__in"] = correspondent_id
         if title:
             metadata["title__icontains"] = title
         if created_from:
             metadata["created__date__gte"] = created_from
         if created_to:
             metadata["created__date__lte"] = created_to
-        field_query = self._field_query(field_filters, taxonomy) if field_filters else None
 
         params: Params = dict(metadata)
         reads_values = query is not None or field_query is not None
@@ -572,7 +641,7 @@ class DocumentService:
         created_from = _check_date("created_from", created_from)
         created_to = _check_date("created_to", created_to)
         taxonomy = await self._taxonomy()
-        target = taxonomy.field(field)
+        taxonomy, target = await self._resolving(taxonomy, lambda t: t.field(field))
         if target.data_type not in NUMERIC_TYPES:
             raise InvalidArgument(
                 f"{target.name} is a {target.data_type} field; only monetary, integer and "
@@ -584,7 +653,9 @@ class DocumentService:
             if keyword in ("correspondent", "document_type"):
                 group_by = keyword
             else:
-                group_field = taxonomy.field(group_by)
+                taxonomy, group_field = await self._resolving(
+                    taxonomy, lambda t: t.field(group_by)
+                )
 
         params = self._base(taxonomy)
         self._keep_values_only(params, taxonomy)
