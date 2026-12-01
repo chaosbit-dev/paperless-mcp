@@ -37,6 +37,7 @@ def make(fake: FakePaperless, clock: Clock, token: str = "tok-reader") -> Docume
     )
 
 
+# @spec DACC-VAL-004
 async def test_second_call_within_ttl_skips_the_lookups(fake: FakePaperless) -> None:
     service = make(fake, Clock())
     await service.search_documents()
@@ -45,6 +46,7 @@ async def test_second_call_within_ttl_skips_the_lookups(fake: FakePaperless) -> 
     assert all(count(fake, p) == 0 for p in LOOKUPS)
 
 
+# @spec DACC-VAL-004
 async def test_lookups_are_refetched_after_the_ttl(fake: FakePaperless) -> None:
     clock = Clock()
     service = make(fake, clock)
@@ -57,6 +59,7 @@ async def test_lookups_are_refetched_after_the_ttl(fake: FakePaperless) -> None:
     assert all(count(fake, p) == 2 for p in LOOKUPS)
 
 
+# @spec DACC-VAL-004
 async def test_tags_and_document_types_are_read_every_call(fake: FakePaperless) -> None:
     service = make(fake, Clock())
     await service.search_documents()
@@ -78,7 +81,7 @@ async def test_a_private_tag_created_between_calls_is_excluded(fake: FakePaperle
     assert 2 not in {d["id"] for d in second["documents"]}
 
 
-# @spec DACC-TOOL-002
+# @spec DACC-TOOL-002, DACC-VAL-004
 async def test_list_schema_always_refetches(fake: FakePaperless) -> None:
     service = make(fake, Clock())
     await service.search_documents()
@@ -89,6 +92,7 @@ async def test_list_schema_always_refetches(fake: FakePaperless) -> None:
     assert all(count(fake, p) == 3 for p in LOOKUPS)
 
 
+# @spec DACC-VAL-005
 async def test_a_new_correspondent_is_found_by_refresh_and_retry(fake: FakePaperless) -> None:
     service = make(fake, Clock())
     await service.search_documents()
@@ -99,6 +103,7 @@ async def test_a_new_correspondent_is_found_by_refresh_and_retry(fake: FakePaper
     assert result["documents"][0]["correspondent"] == "New Payer"
 
 
+# @spec DACC-VAL-005
 async def test_a_new_custom_field_is_found_by_refresh_and_retry(fake: FakePaperless) -> None:
     service = make(fake, Clock())
     await service.search_documents()
@@ -108,6 +113,7 @@ async def test_a_new_custom_field_is_found_by_refresh_and_retry(fake: FakePaperl
     assert result["figures"]["sum"] == "7.00"
 
 
+# @spec DACC-VAL-005
 async def test_a_name_missing_from_a_fresh_fetch_is_not_fetched_twice(
     fake: FakePaperless,
 ) -> None:
@@ -117,6 +123,7 @@ async def test_a_name_missing_from_a_fresh_fetch_is_not_fetched_twice(
     assert all(count(fake, p) == 1 for p in LOOKUPS)
 
 
+# @spec DACC-VAL-005
 async def test_a_name_resolved_by_retry_also_renders(
     fake: FakePaperless,
 ) -> None:
@@ -158,6 +165,7 @@ async def test_a_bad_tag_is_reported_before_a_correspondent_miss_refetches(
     assert all(count(fake, p) == 0 for p in LOOKUPS)
 
 
+# @spec DACC-VAL-004
 async def test_the_ttl_counts_from_the_start_of_the_fetch(fake: FakePaperless) -> None:
     clock = Clock()
     service = make(fake, clock)
@@ -166,6 +174,7 @@ async def test_the_ttl_counts_from_the_start_of_the_fetch(fake: FakePaperless) -
     assert service._lookups[0] == 1000.0
 
 
+# @spec DACC-VAL-005
 async def test_a_name_that_does_not_exist_still_raises(fake: FakePaperless) -> None:
     service = make(fake, Clock())
     await service.search_documents()
@@ -185,6 +194,7 @@ async def test_a_failed_fetch_is_not_cached(fake: FakePaperless) -> None:
     assert all(count(fake, p) == 1 for p in LOOKUPS)
 
 
+# @spec DACC-VAL-004
 async def test_identities_do_not_share_a_cache(fake: FakePaperless) -> None:
     from .fake_paperless import User
 
