@@ -157,6 +157,8 @@ class Taxonomy:
     private_tags: frozenset[int]
     needs_review_tags: frozenset[int]
     excluded_types: frozenset[int]
+    # Correspondents and fields were fetched for this call, not reused from the cache.
+    fresh: bool = False
 
     def tag(self, name: str) -> int:
         return _resolve(self.tags, "tag", name)
@@ -262,6 +264,7 @@ class DocumentService:
         `LOOKUP_TTL` seconds.
         """
         cached = self._lookup_tables(refresh=refresh)
+        started = self._clock()
         if cached is None:
             tags, types, correspondents, fields = await asyncio.gather(
                 self._client.list_all("/api/tags/"),
@@ -295,7 +298,7 @@ class DocumentService:
         if cached is None:
             correspondent_names, custom_fields = self._parse_lookups(correspondents, fields)
             # Stored only once every fetch has succeeded and the rules checked out.
-            self._lookups = (self._clock(), correspondent_names, custom_fields)
+            self._lookups = (started, correspondent_names, custom_fields)
         else:
             correspondent_names, custom_fields = cached
         return Taxonomy(
@@ -306,6 +309,7 @@ class DocumentService:
             private_tags=private_tags,
             needs_review_tags=named(tag_names, NEEDS_REVIEW_TAG),
             excluded_types=named(type_names, *self._excluded),
+            fresh=cached is None,
         )
 
     @staticmethod
@@ -339,8 +343,23 @@ class DocumentService:
         try:
             return taxonomy, resolve(taxonomy)
         except UnknownName:
+            if taxonomy.fresh:
+                raise
             taxonomy = await self._taxonomy(refresh=True)
             return taxonomy, resolve(taxonomy)
+
+    async def _current(self, taxonomy: Taxonomy, docs: Sequence[Mapping[str, Any]]) -> Taxonomy:
+        """The taxonomy, refreshed once if a document names a correspondent or field it lacks."""
+        if taxonomy.fresh:
+            return taxonomy
+        for doc in docs:
+            correspondent = doc.get("correspondent")
+            if correspondent and correspondent not in taxonomy.correspondents:
+                return await self._taxonomy(refresh=True)
+            for entry in doc.get("custom_fields") or []:
+                if entry["field"] not in taxonomy.fields:
+                    return await self._taxonomy(refresh=True)
+        return taxonomy
 
     # @spec DACC-RULE-001, DACC-RULE-002, DACC-RULE-004
     def _base(self, taxonomy: Taxonomy) -> Params:
@@ -596,6 +615,7 @@ class DocumentService:
             params["ordering"] = "-created"
 
         total, results = await self._page(params, limit, page, taxonomy)
+        taxonomy = await self._current(taxonomy, results)
         out: dict[str, Any] = {
             "total": total,
             "documents": [self._render(doc, taxonomy) for doc in results],
@@ -623,6 +643,7 @@ class DocumentService:
             raise
         if doc.get("document_type") in taxonomy.excluded_types:
             raise missing
+        taxonomy = await self._current(taxonomy, [doc])
         return self._render(doc, taxonomy, detail=True)
 
     # -- summarize_field ----------------------------------------------------------------
@@ -683,6 +704,8 @@ class DocumentService:
                 break
             page += 1
 
+        if group_by == "correspondent":
+            taxonomy = await self._current(taxonomy, docs)
         overall = _Figures()
         groups: dict[str, _Figures] = {}
         currencies: set[str | None] = set()
@@ -768,6 +791,7 @@ class DocumentService:
         chosen = views[_resolve({i: str(v["name"]) for i, v in views.items()}, "saved view", view)]
         params = self._view_params(chosen, taxonomy)
         total, results = await self._page(params, limit, page, taxonomy)
+        taxonomy = await self._current(taxonomy, results)
         out: dict[str, Any] = {
             "total": total,
             "documents": [self._render(doc, taxonomy) for doc in results],

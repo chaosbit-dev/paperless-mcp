@@ -103,7 +103,43 @@ async def test_a_new_custom_field_is_found_by_refresh_and_retry(fake: FakePaperl
     service = make(fake, Clock())
     await service.search_documents()
     fake.custom_fields[30] = ("Deductible", "monetary")
-    await service.summarize_field("Deductible")
+    fake.documents[0]["custom_fields"].append({"field": 30, "value": "USD7.00"})
+    result = await service.summarize_field("Deductible")
+    assert result["figures"]["sum"] == "7.00"
+
+
+async def test_a_name_missing_from_a_fresh_fetch_is_not_fetched_twice(
+    fake: FakePaperless,
+) -> None:
+    service = make(fake, Clock())
+    with pytest.raises(UnknownName):
+        await service.search_documents(correspondent="Nobody")
+    assert all(count(fake, p) == 1 for p in LOOKUPS)
+
+
+async def test_results_render_a_correspondent_and_field_created_within_the_ttl(
+    fake: FakePaperless,
+) -> None:
+    service = make(fake, Clock())
+    await service.search_documents()
+    fake.correspondents[3] = "New Payer"
+    fake.custom_fields[30] = ("Deductible", "string")
+    fake.documents[0]["correspondent"] = 3
+    fake.documents[0]["custom_fields"].append({"field": 30, "value": "gold"})
+    docs = (await service.search_documents(query="statement"))["documents"]
+    doc = next(d for d in docs if d["id"] == 1)
+    assert doc["correspondent"] == "New Payer"
+    assert doc["fields"]["Deductible"] == "gold"
+    detail = await service.get_document(1)
+    assert detail["correspondent"] == "New Payer"
+
+
+async def test_the_ttl_counts_from_the_start_of_the_fetch(fake: FakePaperless) -> None:
+    clock = Clock()
+    service = make(fake, clock)
+    await service.search_documents()
+    assert service._lookups is not None
+    assert service._lookups[0] == 1000.0
 
 
 async def test_a_name_that_does_not_exist_still_raises(fake: FakePaperless) -> None:
