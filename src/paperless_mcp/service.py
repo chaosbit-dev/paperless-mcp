@@ -42,6 +42,27 @@ MAX_SUMMARIZED = 2000
 SUMMARY_PAGE_SIZE = 100
 EMPTY_GROUP = "(empty)"
 
+
+# @spec DACC-VAL-006
+def unknown_correspondent(correspondent_id: Any) -> str:
+    """Stands in for a correspondent the held list lacks: never "no correspondent"."""
+    return f"(correspondent {correspondent_id})"
+
+
+# @spec DACC-VAL-006
+def unknown_field(field_id: Any) -> str:
+    """Names a custom field the held list lacks, so its value is shown, not dropped."""
+    return f"(field {field_id})"
+
+
+def _correspondent_name(taxonomy: Taxonomy, correspondent_id: Any) -> str | None:
+    """The correspondent's name, its id when the held list lacks it, None when unset."""
+    if not correspondent_id:
+        return None
+    name = taxonomy.correspondents.get(correspondent_id)
+    return unknown_correspondent(correspondent_id) if name is None else name
+
+
 # Never `content`: document text stays in Paperless.
 LIST_FIELDS = "id,title,document_type,correspondent,tags,created,custom_fields"
 DETAIL_FIELDS = f"{LIST_FIELDS},notes"
@@ -438,7 +459,7 @@ class DocumentService:
             "id": doc["id"],
             "title": cut("title", doc.get("title")),
             "document_type": taxonomy.document_types.get(doc_type) if doc_type else None,
-            "correspondent": taxonomy.correspondents.get(correspondent) if correspondent else None,
+            "correspondent": _correspondent_name(taxonomy, correspondent),
             "tags": [taxonomy.tags[t] for t in doc.get("tags", []) if t in taxonomy.tags],
             "created": str(doc["created"])[:10] if doc.get("created") else None,
             "url": f"{self._ui}/documents/{doc['id']}/details",
@@ -449,8 +470,13 @@ class DocumentService:
         else:
             fields: dict[str, Any] = {}
             for entry in doc.get("custom_fields") or []:
+                if _is_empty(entry.get("value")):
+                    continue
                 field = taxonomy.fields.get(entry["field"])
-                if field is None or _is_empty(entry.get("value")):
+                if field is None:
+                    # @spec DACC-VAL-006: created after the held list; show it by id.
+                    name = unknown_field(entry["field"])
+                    fields[name] = cut(name, entry["value"])
                     continue
                 if not detail and field.name.casefold() in BOOKKEEPING_FIELDS:
                     continue
@@ -762,7 +788,7 @@ class DocumentService:
             if isinstance(name, dict):
                 name = f"{name['currency'] or ''}{name['amount']}"
         elif group_by == "correspondent":
-            name = taxonomy.correspondents.get(doc.get("correspondent") or 0)
+            name = _correspondent_name(taxonomy, doc.get("correspondent"))
         else:
             name = taxonomy.document_types.get(doc.get("document_type") or 0)
         # @spec DACC-SUM-008
