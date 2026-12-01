@@ -43,6 +43,8 @@ DOCUMENT_PARAMS = {
     "created__date__lte",
     "created__date__gt",
     "created__date__lt",
+    "added__date__gte",
+    "added__date__lte",
     "custom_field_query",
 }
 ORDERINGS = {"created", "-created", "added", "-added"}
@@ -363,6 +365,8 @@ class FakePaperless:
             "created__date__lte": lambda: doc["created"] <= params["created__date__lte"],
             "created__date__gt": lambda: doc["created"] > params["created__date__gt"],
             "created__date__lt": lambda: doc["created"] < params["created__date__lt"],
+            "added__date__gte": lambda: doc["added"][:10] >= params["added__date__gte"],
+            "added__date__lte": lambda: doc["added"][:10] <= params["added__date__lte"],
             "custom_field_query": lambda: self._field_query(
                 doc, json.loads(params["custom_field_query"])
             ),

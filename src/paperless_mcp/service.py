@@ -552,7 +552,12 @@ class DocumentService:
 
     # @spec DACC-SRCH-007
     async def _metadata_only_matches(
-        self, taxonomy: Taxonomy, metadata: Params, *, typed_filter: bool
+        self,
+        taxonomy: Taxonomy,
+        metadata: Params,
+        *,
+        typed_filter: bool,
+        without: frozenset[int] = frozenset(),
     ) -> int:
         """How many metadata-only documents the call's metadata filters match.
 
@@ -565,13 +570,14 @@ class DocumentService:
             untyped: Params = {
                 **metadata,
                 "document_type__isnull": "true",
-                "tags__id__none": _ids(taxonomy.private_tags),
+                "tags__id__none": _ids(taxonomy.private_tags | without),
             }
             counts.append(self._count(untyped))
         return sum(await asyncio.gather(*counts))
 
     # @spec DACC-SRCH-004, DACC-SRCH-005, DACC-SRCH-008, DACC-SRCH-010, DACC-SRCH-011
-    # @spec DACC-SRCH-012, DACC-RULE-005
+    # @spec DACC-SRCH-012, DACC-RULE-005, DACC-SRCH-013, DACC-SRCH-014, DACC-SRCH-015
+    # @spec DACC-SRCH-016, DACC-SRCH-017
     async def search_documents(
         self,
         *,
@@ -583,12 +589,25 @@ class DocumentService:
         created_from: str | None = None,
         created_to: str | None = None,
         field_filters: Sequence[dict[str, Any]] | None = None,
+        untyped: bool = False,
+        no_correspondent: bool = False,
+        added_from: str | None = None,
+        added_to: str | None = None,
+        without_tags: Sequence[str] | None = None,
         limit: int = 25,
         page: int = 1,
     ) -> dict[str, Any]:
         _check_paging(limit, page)
         created_from = _check_date("created_from", created_from)
         created_to = _check_date("created_to", created_to)
+        added_from = _check_date("added_from", added_from)
+        added_to = _check_date("added_to", added_to)
+        if untyped and (document_type is not None or (query or "").strip() or field_filters):
+            raise InvalidArgument(
+                "untyped cannot be combined with document_type, query or field_filters."
+            )
+        if no_correspondent and correspondent is not None:
+            raise InvalidArgument("no_correspondent cannot be combined with correspondent.")
         query = (query or "").strip() or None
         title = (title or "").strip() or None
 
@@ -596,6 +615,7 @@ class DocumentService:
         # Names are checked in the order the arguments are listed. A refresh on a
         # correspondent or field miss replaces the taxonomy the rest of the call uses.
         tag_ids = {taxonomy.tag(name) for name in tags or []}
+        without_ids = frozenset(taxonomy.tag(name) for name in without_tags or [])
         document_type_id = (
             taxonomy.document_type(document_type) if document_type is not None else None
         )
@@ -614,17 +634,27 @@ class DocumentService:
             metadata["document_type__id__in"] = document_type_id
         if correspondent_id is not None:
             metadata["correspondent__id__in"] = correspondent_id
+        if without_ids:
+            metadata["tags__id__none"] = _ids(without_ids)
+        if untyped:
+            metadata["document_type__isnull"] = "true"
+        if no_correspondent:
+            metadata["correspondent__isnull"] = "true"
         if title:
             metadata["title__icontains"] = title
         if created_from:
             metadata["created__date__gte"] = created_from
         if created_to:
             metadata["created__date__lte"] = created_to
+        if added_from:
+            metadata["added__date__gte"] = added_from
+        if added_to:
+            metadata["added__date__lte"] = added_to
 
         params: Params = dict(metadata)
         reads_values = query is not None or field_query is not None
         if reads_values:
-            self._keep_values_only(params, taxonomy)
+            self._keep_values_only(params, taxonomy, without_ids)
         if field_query is not None:
             params["custom_field_query"] = field_query
         if query is not None:
@@ -639,7 +669,7 @@ class DocumentService:
         }
         if reads_values:
             out["metadata_only_not_searched"] = await self._metadata_only_matches(
-                taxonomy, metadata, typed_filter=document_type is not None
+                taxonomy, metadata, typed_filter=document_type is not None, without=without_ids
             )
         return out
 

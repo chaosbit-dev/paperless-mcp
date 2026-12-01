@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from paperless_mcp.errors import InvalidArgument
+from paperless_mcp.errors import InvalidArgument, UnknownName
 
 if TYPE_CHECKING:
     from paperless_mcp.service import DocumentService
@@ -181,3 +181,78 @@ async def test_order_is_relevance_with_query_and_newest_first_without(
 ) -> None:
     assert ids(await service.search_documents(query="statement"))[0] == 2
     assert ids(await service.search_documents(limit=100)) == [9, 5, 4, 3, 2, 1, 7]
+
+
+# @spec DACC-SRCH-013, DACC-SRCH-008
+async def test_untyped_matches_only_documents_without_a_type(service: DocumentService) -> None:
+    assert ids(await service.search_documents(untyped=True)) == [5]
+
+
+# @spec DACC-SRCH-014
+async def test_no_correspondent_matches_only_documents_without_one(
+    service: DocumentService,
+) -> None:
+    result = await service.search_documents(no_correspondent=True)
+    assert set(ids(result)) == VISIBLE - {1, 2, 3, 7}
+
+
+# @spec DACC-SRCH-015
+async def test_added_range_is_inclusive(service: DocumentService) -> None:
+    both = await service.search_documents(added_from="2026-02-10", added_to="2026-03-15")
+    assert set(ids(both)) == {2, 3, 4}
+    assert set(ids(await service.search_documents(added_from="2026-04-01"))) == {5, 9}
+    assert set(ids(await service.search_documents(added_to="2025-12-31"))) == {7}
+    with pytest.raises(InvalidArgument):
+        await service.search_documents(added_from="01/02/2026")
+    with pytest.raises(InvalidArgument):
+        await service.search_documents(added_to="2026-13-01")
+
+
+# @spec DACC-SRCH-016, DACC-TOOL-004
+async def test_without_tags_excludes_documents_with_any_named_tag(
+    service: DocumentService, fake: FakePaperless
+) -> None:
+    result = await service.search_documents(without_tags=["Medical"])
+    assert set(ids(result)) == {5, 7}
+    result = await service.search_documents(without_tags=["Medical", "Tax 2025"])
+    assert set(ids(result)) == {5}
+    fake.requests.clear()
+    with pytest.raises(UnknownName, match="Nope"):
+        await service.search_documents(without_tags=["Nope"])
+    assert not fake.document_requests
+
+
+# @spec DACC-SRCH-016, DACC-RULE-005
+async def test_without_tags_with_query_keeps_the_private_exclusion(
+    service: DocumentService,
+) -> None:
+    result = await service.search_documents(query="statement", without_tags=["needs-review"])
+    assert set(ids(result)) == {1, 3}
+    assert 4 not in ids(result)
+
+
+# @spec DACC-SRCH-016, DACC-SRCH-007
+async def test_metadata_only_count_honours_without_tags(service: DocumentService) -> None:
+    plain = await service.search_documents(query="nothing")
+    assert plain["metadata_only_not_searched"] == 2
+    without = await service.search_documents(query="nothing", without_tags=["Medical"])
+    assert without["metadata_only_not_searched"] == 1
+
+
+# @spec DACC-SRCH-017
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"untyped": True, "document_type": "EOB"},
+        {"untyped": True, "query": "statement"},
+        {"untyped": True, "field_filters": [{"field": "Provider", "op": "has_value"}]},
+        {"no_correspondent": True, "correspondent": "Acme Health"},
+    ],
+)
+async def test_contradictory_filters_are_refused_before_any_request(
+    service: DocumentService, fake: FakePaperless, arguments: dict[str, Any]
+) -> None:
+    fake.requests.clear()
+    with pytest.raises(InvalidArgument):
+        await service.search_documents(**arguments)
+    assert not fake.requests
