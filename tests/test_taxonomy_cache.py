@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from paperless_mcp.errors import PaperlessError, UnknownName
+from paperless_mcp.errors import ConfigError, PaperlessError, UnknownName
 from paperless_mcp.paperless import PaperlessClient
 from paperless_mcp.service import DocumentService
 
@@ -117,7 +117,7 @@ async def test_a_name_missing_from_a_fresh_fetch_is_not_fetched_twice(
     assert all(count(fake, p) == 1 for p in LOOKUPS)
 
 
-async def test_results_render_a_correspondent_and_field_created_within_the_ttl(
+async def test_a_name_resolved_by_retry_also_renders(
     fake: FakePaperless,
 ) -> None:
     service = make(fake, Clock())
@@ -126,12 +126,36 @@ async def test_results_render_a_correspondent_and_field_created_within_the_ttl(
     fake.custom_fields[30] = ("Deductible", "string")
     fake.documents[0]["correspondent"] = 3
     fake.documents[0]["custom_fields"].append({"field": 30, "value": "gold"})
-    docs = (await service.search_documents(query="statement"))["documents"]
-    doc = next(d for d in docs if d["id"] == 1)
+    result = await service.search_documents(
+        correspondent="New Payer",
+        field_filters=[{"field": "Deductible", "op": "equals", "value": "gold"}],
+    )
+    doc = result["documents"][0]
+    assert doc["id"] == 1
     assert doc["correspondent"] == "New Payer"
     assert doc["fields"]["Deductible"] == "gold"
-    detail = await service.get_document(1)
-    assert detail["correspondent"] == "New Payer"
+
+
+async def test_a_fetch_that_fails_partway_is_not_cached(fake: FakePaperless) -> None:
+    service = make(fake, Clock())
+    del fake.tags[9]
+    with pytest.raises(ConfigError):
+        await service.search_documents()
+    fake.tags[9] = "private"
+    fake.requests.clear()
+    await service.search_documents()
+    assert all(count(fake, p) == 1 for p in LOOKUPS)
+
+
+async def test_a_bad_tag_is_reported_before_a_correspondent_miss_refetches(
+    fake: FakePaperless,
+) -> None:
+    service = make(fake, Clock())
+    await service.search_documents()
+    fake.requests.clear()
+    with pytest.raises(UnknownName, match="tag"):
+        await service.search_documents(tags=["nope"], correspondent="Nobody")
+    assert all(count(fake, p) == 0 for p in LOOKUPS)
 
 
 async def test_the_ttl_counts_from_the_start_of_the_fetch(fake: FakePaperless) -> None:

@@ -348,19 +348,6 @@ class DocumentService:
             taxonomy = await self._taxonomy(refresh=True)
             return taxonomy, resolve(taxonomy)
 
-    async def _current(self, taxonomy: Taxonomy, docs: Sequence[Mapping[str, Any]]) -> Taxonomy:
-        """The taxonomy, refreshed once if a document names a correspondent or field it lacks."""
-        if taxonomy.fresh:
-            return taxonomy
-        for doc in docs:
-            correspondent = doc.get("correspondent")
-            if correspondent and correspondent not in taxonomy.correspondents:
-                return await self._taxonomy(refresh=True)
-            for entry in doc.get("custom_fields") or []:
-                if entry["field"] not in taxonomy.fields:
-                    return await self._taxonomy(refresh=True)
-        return taxonomy
-
     # @spec DACC-RULE-001, DACC-RULE-002, DACC-RULE-004
     def _base(self, taxonomy: Taxonomy) -> Params:
         """Parameters every document list request carries: no excluded type, no content."""
@@ -579,7 +566,12 @@ class DocumentService:
         title = (title or "").strip() or None
 
         taxonomy = await self._taxonomy()
-        # Resolved first: a refresh on a miss replaces the taxonomy everything below uses.
+        # Names are checked in the order the arguments are listed. A refresh on a
+        # correspondent or field miss replaces the taxonomy the rest of the call uses.
+        tag_ids = {taxonomy.tag(name) for name in tags or []}
+        document_type_id = (
+            taxonomy.document_type(document_type) if document_type is not None else None
+        )
         correspondent_id: int | None = None
         if correspondent is not None:
             taxonomy, correspondent_id = await self._resolving(
@@ -589,11 +581,10 @@ class DocumentService:
         if field_filters:
             taxonomy, field_query = await self._field_query(field_filters, taxonomy)
         metadata = self._base(taxonomy)
-        tag_ids = {taxonomy.tag(name) for name in tags or []}
         if tag_ids:
             metadata["tags__id__all"] = _ids(tag_ids)
-        if document_type is not None:
-            metadata["document_type__id__in"] = taxonomy.document_type(document_type)
+        if document_type_id is not None:
+            metadata["document_type__id__in"] = document_type_id
         if correspondent_id is not None:
             metadata["correspondent__id__in"] = correspondent_id
         if title:
@@ -615,7 +606,6 @@ class DocumentService:
             params["ordering"] = "-created"
 
         total, results = await self._page(params, limit, page, taxonomy)
-        taxonomy = await self._current(taxonomy, results)
         out: dict[str, Any] = {
             "total": total,
             "documents": [self._render(doc, taxonomy) for doc in results],
@@ -643,7 +633,6 @@ class DocumentService:
             raise
         if doc.get("document_type") in taxonomy.excluded_types:
             raise missing
-        taxonomy = await self._current(taxonomy, [doc])
         return self._render(doc, taxonomy, detail=True)
 
     # -- summarize_field ----------------------------------------------------------------
@@ -704,8 +693,6 @@ class DocumentService:
                 break
             page += 1
 
-        if group_by == "correspondent":
-            taxonomy = await self._current(taxonomy, docs)
         overall = _Figures()
         groups: dict[str, _Figures] = {}
         currencies: set[str | None] = set()
@@ -791,7 +778,6 @@ class DocumentService:
         chosen = views[_resolve({i: str(v["name"]) for i, v in views.items()}, "saved view", view)]
         params = self._view_params(chosen, taxonomy)
         total, results = await self._page(params, limit, page, taxonomy)
-        taxonomy = await self._current(taxonomy, results)
         out: dict[str, Any] = {
             "total": total,
             "documents": [self._render(doc, taxonomy) for doc in results],
