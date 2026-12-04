@@ -57,7 +57,6 @@ async def test_tool_calls_use_only_the_callers_token(
     ("identities", "environ"),
     [
         ([], ENVIRON),
-        ([OWNER.model_copy(update={"mode": "write"})], ENVIRON),
         ([OWNER.model_copy(update={"mode": "admin"})], ENVIRON),
         ([OWNER, OWNER.model_copy(update={"email": "Owner@Example.COM"})], ENVIRON),
         ([OWNER], {}),

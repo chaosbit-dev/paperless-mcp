@@ -66,3 +66,21 @@ class PaperlessStatusError(PaperlessError):
     def __init__(self, status: int) -> None:
         super().__init__(f"Paperless answered with HTTP {status}.")
         self.status = status
+
+
+class WriteRefused(ToolError):
+    """A write rule refused the call before anything was sent to Paperless."""
+
+    def __init__(self, rule: str, message: str) -> None:
+        super().__init__(message)
+        # The spec ID of the refusing rule, for the audit line.
+        self.rule = rule
+
+
+class PartialWrite(ToolError):
+    """A write failed part-way; the message states the document as Paperless now holds it."""
+
+    def __init__(self, message: str, applied: list[dict[str, object]]) -> None:
+        super().__init__(message)
+        # The changes made before the failure, for the audit line.
+        self.applied = applied

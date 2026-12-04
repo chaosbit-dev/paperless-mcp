@@ -26,7 +26,7 @@ async def test_list_schema_returns_names_and_field_types_without_excluded_types(
 ) -> None:
     fake.add_saved_view(1, "EOBs", [(28, "1")])
     schema = await service.list_schema()
-    assert sorted(schema["document_types"]) == ["EOB", "Form 1098", "Invoice"]
+    assert sorted(schema["document_types"]) == ["Credit Report", "EOB", "Form 1098", "Invoice"]
     assert sorted(schema["tags"]) == ["Medical", "Tax 2025", "needs-review", "private"]
     assert sorted(schema["correspondents"]) == ["Acme Health", "Mortgage Servicer"]
     assert schema["saved_views"] == ["EOBs"]
@@ -127,6 +127,26 @@ async def test_notes_by_people_are_never_returned(service: DocumentService) -> N
     doc = await service.get_document(1)
     assert "call them back" not in str(doc)
     assert len(doc["notes"]) == 1
+
+
+# @spec DACC-TOOL-005, DACC-TOOL-006
+async def test_notes_by_claude_writer_are_returned_with_their_author(
+    service: DocumentService, fake: FakePaperless
+) -> None:
+    fake.document(1)["notes"].append(
+        {
+            "id": 99,
+            "note": "Filed as EOB from the letterhead.",
+            "created": "2026-12-04T12:00:00Z",
+            "user": {"id": 8, "username": "claude-writer"},
+        }
+    )
+    doc = await service.get_document(1)
+    assert [(n["author"], n["note"]) for n in doc["notes"]] == [
+        ("jocasta-extractor", "Filled Provider (haiku)"),
+        ("claude-writer", "Filed as EOB from the letterhead."),
+    ]
+    assert "call them back" not in str(doc)
 
 
 # @spec DACC-TOOL-007
