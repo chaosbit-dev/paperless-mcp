@@ -967,19 +967,25 @@ class DocumentService:
             # Without them filing cannot be done to the rules, so nothing is written.
             raise ConfigError(f"Paperless has no {INBOX_TAG!r} or {FILED_TAG!r} tag.")
         doc = await self._read_for_write(document_id)
+        self._check_document(doc, document_id, taxonomy)
+        return doc
+
+    @staticmethod
+    def _check_document(doc: Mapping[str, Any], document_id: int, taxonomy: Taxonomy) -> None:
         if doc.get("document_type") in taxonomy.excluded_types:
             raise _not_found(document_id)
-        if taxonomy.private_tags.intersection(doc.get("tags") or []):
+        tags = set(doc.get("tags") or [])
+        # A tag this identity cannot see could be a `private` it cannot recognise.
+        if taxonomy.private_tags & tags or tags - set(taxonomy.tags):
             raise WriteRefused(
                 "DACC-WR-004", f"Document {document_id} is private; it cannot be written to."
             )
-        if not taxonomy.inbox_tags.intersection(doc.get("tags") or []):
+        if not taxonomy.inbox_tags & tags:
             raise WriteRefused(
                 "DACC-WR-001",
                 f"Document {document_id} is not in the inbox; only inbox documents are filed "
                 "or noted.",
             )
-        return doc
 
     async def _read_for_write(self, document_id: int) -> dict[str, Any]:
         try:
@@ -1069,27 +1075,31 @@ class DocumentService:
                 taxonomy, lambda t: t.correspondent(correspondent)
             )
 
-        doc = await self._writable(document_id, taxonomy)
-        current_type = doc.get("document_type")
-        retype = type_id is not None and type_id != current_type
-        if current_type is None and not retype:
-            raise WriteRefused(
-                "DACC-WR-003",
-                f"Document {document_id} has no document type; filing it needs one.",
-            )
-        if retype:
-            if type_id in taxonomy.sealed_types and current_type is not None:
+        def type_rules(doc: Mapping[str, Any]) -> tuple[int | None, bool]:
+            current = doc.get("document_type")
+            retype = type_id is not None and type_id != current
+            if current is None and not retype:
+                raise WriteRefused(
+                    "DACC-WR-003",
+                    f"Document {document_id} has no document type; filing it needs one.",
+                )
+            if retype and type_id in taxonomy.sealed_types and current is not None:
                 raise WriteRefused(
                     "DACC-WR-006",
                     f"{document_type} is a sealed type; only a document with no type can be "
                     "given it. Leave a note instead.",
                 )
-            if current_type in taxonomy.sealed_types:
+            if retype and current in taxonomy.sealed_types:
                 raise WriteRefused(
                     "DACC-WR-007",
                     f"Document {document_id} has a sealed type and is never retyped. Leave a "
                     "note instead.",
                 )
+            return current, retype
+
+        doc = await self._writable(document_id, taxonomy)
+        current_type, retype = type_rules(doc)
+        if retype:
             marker, retries = await self._extraction_fields(taxonomy)
             refusal = WriteRefused(
                 "DACC-WR-018",
@@ -1098,8 +1108,12 @@ class DocumentService:
             )
             if self._extracted(doc, marker, retries):
                 raise refusal
-            # Read again immediately before the change: the extractor may have committed.
-            if self._extracted(await self._read_for_write(document_id), marker, retries):
+            # Read again immediately before the change, and judge it all again on what
+            # Paperless holds now: the extractor or a person may have changed it.
+            doc = await self._read_for_write(document_id)
+            self._check_document(doc, document_id, taxonomy)
+            current_type, retype = type_rules(doc)
+            if retype and self._extracted(doc, marker, retries):
                 raise refusal
 
         old_correspondent = doc.get("correspondent")
@@ -1158,7 +1172,16 @@ class DocumentService:
             raise PartialWrite(
                 await self._stopped(document_id, error, taxonomy), applied
             ) from None
-        return {"document": await self.get_document(document_id), "changes": applied}
+        try:
+            document = await self.get_document(document_id)
+        except (PaperlessError, DocumentNotFound) as error:
+            # Every change landed; only the read-back failed. Say so, and keep the record.
+            raise PartialWrite(
+                f"Document {document_id} was filed, but reading it back failed: {error} "
+                "The changes listed in the audit were made; check it in Paperless.",
+                applied,
+            ) from None
+        return {"document": document, "changes": applied}
 
     async def _stopped(self, document_id: int, error: PaperlessError, taxonomy: Taxonomy) -> str:
         """The part-way error: the document as Paperless now holds it, read again."""
@@ -1208,15 +1231,30 @@ class DocumentService:
         )
         # The held list no longer has every correspondent: the new name must resolve at once.
         self._lookups = None
-        corr_id = int(created["id"])
-        stored = await self._client.get(f"/api/correspondents/{corr_id}/")
+        try:
+            corr_id = int(created["id"])
+        except (TypeError, KeyError, ValueError):
+            raise PaperlessError(
+                f"Paperless answered the creation of {name!r} with an unexpected body; check "
+                "in Paperless whether it was created."
+            ) from None
+        # @spec DACC-AUD-008: recorded whatever happens next, since it exists now.
+        audit: dict[str, object] = {"created_correspondent": {"id": corr_id, "name": name}}
+        try:
+            stored = await self._client.get(f"/api/correspondents/{corr_id}/")
+        except PaperlessError as error:
+            raise PartialWrite(
+                f"Correspondent {name!r} was created as {corr_id}, but reading it back "
+                f"failed: {error} Check in Paperless that it is unowned with matching off.",
+                [],
+                audit=audit,
+            ) from None
         if stored.get("owner") is not None or stored.get("matching_algorithm") != MATCH_NONE:
             raise WriteRefused(
                 "DACC-WR-015",
                 f"Paperless created correspondent {corr_id} owned or with automatic matching "
                 "on; correct it in Paperless before using it.",
-                # @spec DACC-AUD-008: it was created all the same.
-                audit={"created_correspondent": {"id": corr_id, "name": name}},
+                audit=audit,
             )
         return {"id": corr_id, "name": str(stored.get("name", name))}
 

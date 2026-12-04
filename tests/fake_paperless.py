@@ -142,6 +142,11 @@ class FakePaperless:
         self.create_ignores_owner = False
         # Called with (document id, how many times it has been read) after each detail read.
         self.after_detail_read: Callable[[int, int], None] | None = None
+        # Answer a document's detail reads with this status from the given read on:
+        # (status, first failing read number).
+        self.fail_detail_reads: tuple[int, int] | None = None
+        # Answer every single-correspondent read with this status.
+        self.fail_correspondent_reads: int | None = None
         self._detail_reads: dict[int, int] = {}
 
     # -- building data -----------------------------------------------------------------
@@ -289,6 +294,8 @@ class FakePaperless:
         match = re.fullmatch(r"/api/correspondents/(\d+)/", path)
         if match:
             self._check_params(params, set())
+            if self.fail_correspondent_reads is not None:
+                return httpx2.Response(self.fail_correspondent_reads, json={"detail": "error"})
             if int(match[1]) not in self.correspondents:
                 return httpx2.Response(404, json={"detail": "Not found."})
             return httpx2.Response(200, json=self._correspondent(int(match[1])))
@@ -301,6 +308,9 @@ class FakePaperless:
                     response = httpx2.Response(200, json=self._project(doc, params))
                     reads = self._detail_reads.get(doc["id"], 0) + 1
                     self._detail_reads[doc["id"]] = reads
+                    failing = self.fail_detail_reads
+                    if failing is not None and reads >= failing[1]:
+                        return httpx2.Response(failing[0], json={"detail": "error"})
                     if self.after_detail_read is not None:
                         self.after_detail_read(doc["id"], reads)
                     return response

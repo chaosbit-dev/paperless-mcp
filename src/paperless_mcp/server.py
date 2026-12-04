@@ -245,6 +245,7 @@ def build_app(
                 extra.update(error.audit)
             if isinstance(error, PartialWrite):
                 extra["changes"] = error.applied
+                extra.update(error.audit)
             _audit(
                 **who,
                 tool=tool,

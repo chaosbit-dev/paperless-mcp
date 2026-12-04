@@ -82,7 +82,15 @@ class WriteRefused(ToolError):
 class PartialWrite(ToolError):
     """A write failed part-way; the message states the document as Paperless now holds it."""
 
-    def __init__(self, message: str, applied: list[dict[str, object]]) -> None:
+    def __init__(
+        self,
+        message: str,
+        applied: list[dict[str, object]],
+        *,
+        audit: dict[str, object] | None = None,
+    ) -> None:
         super().__init__(message)
         # The changes made before the failure, for the audit line.
         self.applied = applied
+        # Anything else the call did before it failed, for the audit line.
+        self.audit = audit or {}

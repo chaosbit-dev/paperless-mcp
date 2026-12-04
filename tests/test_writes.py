@@ -478,3 +478,65 @@ async def test_sealed_type_and_extraction_field_match_regardless_of_case(
     await refused(writer.file_document(21, document_type="Credit Report"), "DACC-WR-006")
     writer_fake.custom_fields[8] = ("extraction", "string")
     await refused(writer.file_document(22, document_type="Invoice"), "DACC-WR-018")
+
+
+# -- review follow-ups -------------------------------------------------------------------
+
+
+# @spec DACC-WR-004
+async def test_a_document_carrying_a_tag_the_writer_cannot_see_is_refused(
+    writer: DocumentService, writer_fake: FakePaperless
+) -> None:
+    # A tag id absent from the writer's tag list could be a `private` it cannot recognise.
+    writer_fake.document(21)["tags"].append(99)
+    await refused(writer.file_document(21, correspondent="Acme Health"), "DACC-WR-004")
+    await refused(writer.add_note(21, "x"), "DACC-WR-004")
+    assert writer_fake.writes == []
+
+
+# @spec DACC-WR-004, DACC-WR-007, DACC-WR-018
+@pytest.mark.parametrize(
+    ("change", "rule"),
+    [("private", "DACC-WR-004"), ("sealed", "DACC-WR-007"), ("filed", "DACC-WR-001")],
+)
+async def test_every_rule_is_applied_again_to_the_read_just_before_a_retype(
+    writer: DocumentService, writer_fake: FakePaperless, change: str, rule: str
+) -> None:
+    def between(doc_id: int, reads: int) -> None:
+        if doc_id != 21 or reads != 1:
+            return
+        doc = writer_fake.document(21)
+        if change == "private":
+            doc["tags"].append(9)
+        elif change == "sealed":
+            doc["document_type"] = CREDIT_REPORT
+        else:
+            doc["tags"] = [CLAUDE_FILED]
+
+    writer_fake.after_detail_read = between
+    await refused(writer.file_document(21, document_type="EOB"), rule)
+    assert writer_fake.writes == []
+
+
+# @spec DACC-WR-010, DACC-AUD-006
+async def test_a_failed_read_back_after_filing_still_reports_the_changes(
+    writer: DocumentService, writer_fake: FakePaperless
+) -> None:
+    # Read 1 is the check; read 2 is the read-back after every write landed.
+    writer_fake.fail_detail_reads = (500, 2)
+    with pytest.raises(PartialWrite) as caught:
+        await writer.file_document(21, correspondent="Acme Health")
+    assert [c["field"] for c in caught.value.applied] == ["correspondent", "tags"]
+    assert writer_fake.document(21)["tags"] == [CLAUDE_FILED]
+
+
+# @spec DACC-AUD-008
+async def test_a_failed_correspondent_read_back_still_records_the_creation(
+    writer: DocumentService, writer_fake: FakePaperless
+) -> None:
+    writer_fake.fail_correspondent_reads = 500
+    with pytest.raises(PartialWrite) as caught:
+        await writer.add_correspondent("Fannin County Coop")
+    created = caught.value.audit["created_correspondent"]
+    assert isinstance(created, dict)
+    assert writer_fake.correspondents[created["id"]] == "Fannin County Coop"
