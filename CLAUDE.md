@@ -1,6 +1,7 @@
 # paperless-mcp
 
-MCP server over Paperless-ngx. Read-only today; see README.md.
+MCP server over Paperless-ngx: read tools at `/mcp`, inbox filing at `/mcp/write`; see
+README.md.
 
 ## Dev loop
 

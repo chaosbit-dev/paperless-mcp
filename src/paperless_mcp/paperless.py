@@ -56,6 +56,23 @@ class PaperlessClient:
             raise PaperlessStatusError(response.status_code)
         return body
 
+    # @spec DACC-ERR-001
+    async def post(self, path: str, body: Mapping[str, Any]) -> Any:
+        """POST a JSON body to `path` under `/api/` and return the decoded JSON, if any."""
+        try:
+            response = await self._http.post(path, json=dict(body))
+        except httpx2.TimeoutException:
+            # The request may still have been applied.
+            raise PaperlessTimeout("Paperless did not answer in time.") from None
+        except httpx2.TransportError:
+            raise PaperlessUnreachable("Could not reach Paperless.") from None
+        if response.status_code >= 300:
+            raise PaperlessStatusError(response.status_code)
+        try:
+            return response.json()
+        except ValueError:
+            return None
+
     async def list_all(self, path: str) -> list[dict[str, Any]]:
         """Every object of a taxonomy endpoint, following its pages."""
         items: list[dict[str, Any]] = []

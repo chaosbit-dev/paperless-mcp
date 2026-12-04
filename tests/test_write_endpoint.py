@@ -66,8 +66,12 @@ async def writer_app(
     return await build(settings, fake, access_keys, WRITER_ENVIRON)
 
 
-async def status(app: Starlette, path: str, token: str | None, *, host: str = HOST) -> int:
-    async with http_client(app, token) as client:
+async def status(
+    app: Starlette, path: str, token: str | None, *, host: str = HOST, serve: bool = True
+) -> int:
+    """The status an initialize request to `path` gets. The app's lifespan runs once, so a
+    test checking several statuses enters it itself and passes `serve=False`."""
+    async with http_client(app, token, serve=serve) as client:
         response = await client.post(
             path,
             json=INITIALIZE,
@@ -100,10 +104,11 @@ async def test_the_read_endpoint_is_exactly_mcp(
     writer_settings: Settings, fake: FakePaperless, access_keys: AccessKeys
 ) -> None:
     app = await writer_app(writer_settings, fake, access_keys)
-    async with mcp_session(app, access_keys.token()) as session:
-        tools = {t.name for t in (await session.list_tools()).tools}
+    async with app.router.lifespan_context(app):
+        async with mcp_session(app, access_keys.token(), serve=False) as session:
+            tools = {t.name for t in (await session.list_tools()).tools}
+        assert await status(app, "/mcp/other", access_keys.token(), serve=False) == 404
     assert tools == READ_TOOLS
-    assert await status(app, "/mcp/other", access_keys.token()) == 404
 
 
 # @spec DACC-ACC-002, DACC-ACC-003
@@ -111,8 +116,10 @@ async def test_the_write_endpoint_requires_a_valid_access_jwt(
     writer_settings: Settings, fake: FakePaperless, access_keys: AccessKeys
 ) -> None:
     app = await writer_app(writer_settings, fake, access_keys)
-    assert await status(app, WRITE_PATH, None) == 401
-    assert await status(app, WRITE_PATH, access_keys.token(aud=["someone-else"])) == 401
+    async with app.router.lifespan_context(app):
+        assert await status(app, WRITE_PATH, None, serve=False) == 401
+        wrong_audience = access_keys.token(aud=["someone-else"])
+        assert await status(app, WRITE_PATH, wrong_audience, serve=False) == 401
     assert fake.writes == []
 
 
@@ -131,10 +138,11 @@ async def test_each_endpoint_admits_only_identities_of_its_mode(
     with_writer(settings, email="filer@example.com")
     app = await writer_app(settings, fake, access_keys)
     reader, filer = access_keys.token(), access_keys.token(email="FILER@example.com")
-    assert await status(app, WRITE_PATH, reader) == 403
-    assert await status(app, "/mcp", filer) == 403
-    assert await status(app, "/mcp", reader) == 200
-    assert await status(app, WRITE_PATH, filer) == 200
+    async with app.router.lifespan_context(app):
+        assert await status(app, WRITE_PATH, reader, serve=False) == 403
+        assert await status(app, "/mcp", filer, serve=False) == 403
+        assert await status(app, "/mcp", reader, serve=False) == 200
+        assert await status(app, WRITE_PATH, filer, serve=False) == 200
 
 
 # -- identities --------------------------------------------------------------------------
@@ -304,7 +312,7 @@ async def test_no_write_tool_takes_a_tag(
 ) -> None:
     app = await writer_app(writer_settings, fake, access_keys)
     async with mcp_session(app, access_keys.token(), path=WRITE_PATH) as session:
-        schemas = {t.name: t.inputSchema for t in (await session.list_tools()).tools}
+        schemas = {t.name: t.input_schema for t in (await session.list_tools()).tools}
     assert set(schemas["file_document"]["properties"]) == {
         "id",
         "document_type",
@@ -416,3 +424,23 @@ def test_writer_permissions_are_view_plus_filing() -> None:
         "add_correspondent",
         "add_note",
     }
+
+
+# @spec DACC-AUD-008, DACC-AUD-007
+async def test_a_correspondent_created_owned_is_still_audited_as_created(
+    writer_settings: Settings,
+    fake: FakePaperless,
+    access_keys: AccessKeys,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    app = await writer_app(writer_settings, fake, access_keys)
+    fake.create_ignores_owner = True
+    capsys.readouterr()
+    (result,) = await write_calls(
+        app, access_keys, [("add_correspondent", {"name": "Fannin Coop"})]
+    )
+    assert result.is_error
+    (line,) = audit_lines(capsys.readouterr().out)
+    assert line["refused_by"] == "DACC-WR-015"
+    created = line["created_correspondent"]
+    assert fake.correspondents[created["id"]] == "Fannin Coop"

@@ -71,10 +71,12 @@ class PaperlessStatusError(PaperlessError):
 class WriteRefused(ToolError):
     """A write rule refused the call before anything was sent to Paperless."""
 
-    def __init__(self, rule: str, message: str) -> None:
+    def __init__(self, rule: str, message: str, *, audit: dict[str, object] | None = None) -> None:
         super().__init__(message)
         # The spec ID of the refusing rule, for the audit line.
         self.rule = rule
+        # Anything the call did before the rule refused it, for the audit line.
+        self.audit = audit or {}
 
 
 class PartialWrite(ToolError):
