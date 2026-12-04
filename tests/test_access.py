@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from .conftest import AccessKeys
     from .fake_paperless import FakePaperless
 
-IDENTITIES = {"owner@example.com": Identity("owner@example.com", "tok-reader", "read")}
+IDENTITIES = {"read": {"owner@example.com": Identity("owner@example.com", "tok-reader", "read")}}
 
 
 class Inner:

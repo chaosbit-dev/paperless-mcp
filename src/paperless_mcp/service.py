@@ -1,4 +1,4 @@
-"""The five read tools, as plain functions over one identity's Paperless client."""
+"""The read and write tools, as plain functions over one identity's Paperless client."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 import time
+import unicodedata
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal, InvalidOperation
@@ -16,12 +17,21 @@ from paperless_mcp.errors import (
     DocumentNotFound,
     InvalidArgument,
     MixedCurrency,
+    PaperlessError,
     PaperlessStatusError,
+    PartialWrite,
     TooManyDocuments,
     UnknownName,
     UnsupportedViewRule,
+    WriteRefused,
 )
-from paperless_mcp.permissions import PRIVATE_TAG
+from paperless_mcp.permissions import (
+    EXTRACTION_FIELD,
+    FILED_TAG,
+    INBOX_TAG,
+    PRIVATE_TAG,
+    RETRIES_FIELD,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -30,6 +40,9 @@ if TYPE_CHECKING:
 
 NEEDS_REVIEW_TAG = "needs-review"
 EXTRACTOR_USERNAME = "jocasta-extractor"
+WRITER_USERNAME = "claude-writer"
+# Whose notes are returned: the extractor's provenance and Claude's own.
+NOTE_AUTHORS = frozenset({EXTRACTOR_USERNAME, WRITER_USERNAME})
 # The extractor's own bookkeeping: shown by get_document, left out of lists.
 BOOKKEEPING_FIELDS = frozenset({"extraction", "extraction retries"})
 
@@ -38,6 +51,11 @@ LOOKUP_TTL = 60.0
 
 MAX_LIMIT = 100
 MAX_STRING = 500
+# A note reads back whole: no longer than the length any returned string is cut to.
+MAX_NOTE = MAX_STRING
+MAX_CORRESPONDENT_NAME = 128
+MATCH_NONE = 0
+BULK_EDIT = "/api/documents/bulk_edit/"
 MAX_SUMMARIZED = 2000
 SUMMARY_PAGE_SIZE = 100
 EMPTY_GROUP = "(empty)"
@@ -172,6 +190,9 @@ class Taxonomy:
     private_tags: frozenset[int]
     needs_review_tags: frozenset[int]
     excluded_types: frozenset[int]
+    sealed_types: frozenset[int] = frozenset()
+    inbox_tags: frozenset[int] = frozenset()
+    filed_tags: frozenset[int] = frozenset()
     # Correspondents and fields were fetched for this call, not reused from the cache.
     fresh: bool = False
 
@@ -252,11 +273,13 @@ class DocumentService:
         *,
         ui_base_url: str,
         excluded_document_types: Sequence[str],
+        sealed_document_types: Sequence[str] = (),
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._client = client
         self._ui = ui_base_url.rstrip("/")
         self._excluded = list(excluded_document_types)
+        self._sealed = list(sealed_document_types)
         self._clock = clock
         # Per instance, so per identity: what each identity may see differs.
         self._lookups: tuple[float, Mapping[int, str], Mapping[int, CustomField]] | None = None
@@ -307,7 +330,7 @@ class DocumentService:
         private_tags = named(tag_names, PRIVATE_TAG)
         if not private_tags:
             raise ConfigError(f"Paperless has no tag named {PRIVATE_TAG!r}.")
-        missing = [n for n in self._excluded if not named(type_names, n)]
+        missing = [n for n in (*self._excluded, *self._sealed) if not named(type_names, n)]
         if missing:
             raise ConfigError(f"Paperless has no document type named {missing[0]!r}.")
         correspondent_names: Mapping[int, str]
@@ -326,6 +349,9 @@ class DocumentService:
             private_tags=private_tags,
             needs_review_tags=named(tag_names, NEEDS_REVIEW_TAG),
             excluded_types=named(type_names, *self._excluded),
+            sealed_types=named(type_names, *self._sealed),
+            inbox_tags=named(tag_names, INBOX_TAG),
+            filed_tags=named(tag_names, FILED_TAG),
             fresh=cached is None,
         )
 
@@ -489,14 +515,20 @@ class DocumentService:
             out["truncated"] = truncated
         return out
 
-    # @spec DACC-TOOL-006
+    # @spec DACC-TOOL-005, DACC-TOOL-006
     @staticmethod
     def _notes(doc: Mapping[str, Any], cut: Any) -> list[dict[str, Any]]:
         notes = []
         for note in doc.get("notes") or []:
-            user = note.get("user")
-            if isinstance(user, dict) and user.get("username") == EXTRACTOR_USERNAME:
-                notes.append({"created": note.get("created"), "note": cut("notes", note["note"])})
+            author = _note_author(note)
+            if author in NOTE_AUTHORS:
+                notes.append(
+                    {
+                        "author": author,
+                        "created": note.get("created"),
+                        "note": cut("notes", note["note"]),
+                    }
+                )
         return notes
 
     # -- list_schema --------------------------------------------------------------------
@@ -679,7 +711,7 @@ class DocumentService:
     async def get_document(self, document_id: int) -> dict[str, Any]:
         taxonomy = await self._taxonomy()
         # One message for a missing document and an excluded one: neither exists here.
-        missing = DocumentNotFound(f"No document with id {document_id}.")
+        missing = _not_found(document_id)
         try:
             doc = await self._client.get(
                 f"/api/documents/{int(document_id)}/", {"fields": DETAIL_FIELDS}
@@ -922,6 +954,310 @@ class DocumentService:
             params["ordering"] = "-created"
         return params
 
+    # -- writes -------------------------------------------------------------------------
+
+    # @spec DACC-WR-005, DACC-WR-004, DACC-WR-001, DACC-WR-019
+    async def _writable(self, document_id: int, taxonomy: Taxonomy) -> dict[str, Any]:
+        """Read the document a write names and apply the document checks, in order.
+
+        Excluded first (the not-found error, so it never shows the document exists), then
+        private, then inbox. The type rules come after, from the caller.
+        """
+        if not taxonomy.inbox_tags or not taxonomy.filed_tags:
+            # Without them filing cannot be done to the rules, so nothing is written.
+            raise ConfigError(f"Paperless has no {INBOX_TAG!r} or {FILED_TAG!r} tag.")
+        doc = await self._read_for_write(document_id)
+        self._check_document(doc, document_id, taxonomy)
+        return doc
+
+    @staticmethod
+    def _check_document(doc: Mapping[str, Any], document_id: int, taxonomy: Taxonomy) -> None:
+        if doc.get("document_type") in taxonomy.excluded_types:
+            raise _not_found(document_id)
+        tags = set(doc.get("tags") or [])
+        # A tag this identity cannot see could be a `private` it cannot recognise.
+        if taxonomy.private_tags & tags or tags - set(taxonomy.tags):
+            raise WriteRefused(
+                "DACC-WR-004", f"Document {document_id} is private; it cannot be written to."
+            )
+        if not taxonomy.inbox_tags & tags:
+            raise WriteRefused(
+                "DACC-WR-001",
+                f"Document {document_id} is not in the inbox; only inbox documents are filed "
+                "or noted.",
+            )
+
+    async def _read_for_write(self, document_id: int) -> dict[str, Any]:
+        try:
+            return await self._client.get(
+                f"/api/documents/{int(document_id)}/", {"fields": DETAIL_FIELDS}
+            )
+        except PaperlessStatusError as error:
+            if error.status == 404:
+                raise _not_found(document_id) from None
+            raise
+
+    async def _extraction_fields(
+        self, taxonomy: Taxonomy
+    ) -> tuple[frozenset[int], frozenset[int]]:
+        """The ids of every `Extraction` and `Extraction Retries` field, whatever their case."""
+
+        def ids(t: Taxonomy, name: str) -> frozenset[int]:
+            return frozenset(
+                i for i, f in t.fields.items() if f.name.casefold() == name.casefold()
+            )
+
+        marker, retries = ids(taxonomy, EXTRACTION_FIELD), ids(taxonomy, RETRIES_FIELD)
+        if (not marker or not retries) and not taxonomy.fresh:
+            taxonomy = await self._taxonomy(refresh=True)
+            marker, retries = ids(taxonomy, EXTRACTION_FIELD), ids(taxonomy, RETRIES_FIELD)
+        if not marker or not retries:
+            # Without them a document already sent to the model cannot be recognised.
+            raise ConfigError(
+                f"Paperless has no {EXTRACTION_FIELD!r} or {RETRIES_FIELD!r} custom field."
+            )
+        return marker, retries
+
+    @staticmethod
+    def _extracted(
+        doc: Mapping[str, Any], marker: frozenset[int], retries: frozenset[int]
+    ) -> bool:
+        """Whether the document's text has already been sent to the model."""
+        for entry in doc.get("custom_fields") or []:
+            value = entry.get("value")
+            if entry.get("field") in marker and not _is_empty(value):
+                return True
+            if entry.get("field") in retries and not _is_empty(value):
+                try:
+                    if int(str(value)) > 0:
+                        return True
+                except ValueError:
+                    # An unreadable count is not proof the text was never sent.
+                    return True
+        return False
+
+    @staticmethod
+    def _has_note(doc: Mapping[str, Any], text: str) -> bool:
+        """Whether `claude-writer` has already left this exact note on the document."""
+        return any(
+            _note_author(n) == WRITER_USERNAME and n.get("note") == text
+            for n in doc.get("notes") or []
+        )
+
+    async def _bulk_edit(
+        self, document_id: int, method: str, parameters: Mapping[str, Any]
+    ) -> None:
+        # @spec DACC-WR-014: only the filing operation and its own parameters are sent.
+        await self._client.post(
+            BULK_EDIT, {"documents": [document_id], "method": method, "parameters": parameters}
+        )
+
+    # @spec DACC-WR-001, DACC-WR-002, DACC-WR-003, DACC-WR-006, DACC-WR-007, DACC-WR-008
+    # @spec DACC-WR-009, DACC-WR-010, DACC-WR-011, DACC-WR-012, DACC-WR-013, DACC-WR-017
+    # @spec DACC-WR-018, DACC-WR-019, DACC-WR-021, DACC-RULE-011
+    async def file_document(
+        self,
+        document_id: int,
+        *,
+        document_type: str | None = None,
+        correspondent: str | None = None,
+        note: str | None = None,
+    ) -> dict[str, Any]:
+        # Argument checks that do not read the document come first.
+        if document_type is None and correspondent is None:
+            raise InvalidArgument("Give a document_type, a correspondent or both to file.")
+        note = _check_note(note) if note is not None else None
+        taxonomy = await self._taxonomy()
+        type_id = taxonomy.document_type(document_type) if document_type is not None else None
+        correspondent_id: int | None = None
+        if correspondent is not None:
+            taxonomy, correspondent_id = await self._resolving(
+                taxonomy, lambda t: t.correspondent(correspondent)
+            )
+
+        def type_rules(doc: Mapping[str, Any]) -> tuple[int | None, bool]:
+            current = doc.get("document_type")
+            retype = type_id is not None and type_id != current
+            if current is None and not retype:
+                raise WriteRefused(
+                    "DACC-WR-003",
+                    f"Document {document_id} has no document type; filing it needs one.",
+                )
+            if retype and type_id in taxonomy.sealed_types and current is not None:
+                raise WriteRefused(
+                    "DACC-WR-006",
+                    f"{document_type} is a sealed type; only a document with no type can be "
+                    "given it. Leave a note instead.",
+                )
+            if retype and current in taxonomy.sealed_types:
+                raise WriteRefused(
+                    "DACC-WR-007",
+                    f"Document {document_id} has a sealed type and is never retyped. Leave a "
+                    "note instead.",
+                )
+            return current, retype
+
+        doc = await self._writable(document_id, taxonomy)
+        current_type, retype = type_rules(doc)
+        if retype:
+            marker, retries = await self._extraction_fields(taxonomy)
+            refusal = WriteRefused(
+                "DACC-WR-018",
+                f"Document {document_id} has already been sent for extraction and is not "
+                "retyped. Leave a note instead, and a person will retype it.",
+            )
+            if self._extracted(doc, marker, retries):
+                raise refusal
+            # Read again immediately before the change, and judge it all again on what
+            # Paperless holds now: the extractor or a person may have changed it.
+            doc = await self._read_for_write(document_id)
+            self._check_document(doc, document_id, taxonomy)
+            current_type, retype = type_rules(doc)
+            if retype and self._extracted(doc, marker, retries):
+                raise refusal
+
+        old_correspondent = doc.get("correspondent")
+        applied: list[dict[str, Any]] = []
+        try:
+            if retype:
+                await self._bulk_edit(document_id, "set_document_type", {"document_type": type_id})
+                applied.append(
+                    {
+                        "document_id": document_id,
+                        "field": "document_type",
+                        "old": taxonomy.document_types.get(current_type) if current_type else None,
+                        "new": taxonomy.document_types.get(type_id or 0),
+                    }
+                )
+            if correspondent_id is not None and correspondent_id != old_correspondent:
+                await self._bulk_edit(
+                    document_id, "set_correspondent", {"correspondent": correspondent_id}
+                )
+                applied.append(
+                    {
+                        "document_id": document_id,
+                        "field": "correspondent",
+                        "old": _correspondent_name(taxonomy, old_correspondent),
+                        "new": _correspondent_name(taxonomy, correspondent_id),
+                    }
+                )
+            if note is not None and not self._has_note(doc, note):
+                await self._client.post(
+                    f"/api/documents/{int(document_id)}/notes/", {"note": note}
+                )
+                applied.append({"document_id": document_id, "field": "note"})
+            # Last, so a call that fails part-way leaves the document in the inbox. Every
+            # `inbox` variant goes; the one `claude-filed` tag is added.
+            filed = min(taxonomy.filed_tags)
+            await self._bulk_edit(
+                document_id,
+                "modify_tags",
+                {"add_tags": [filed], "remove_tags": sorted(taxonomy.inbox_tags)},
+            )
+            applied.append(
+                {
+                    "document_id": document_id,
+                    "field": "tags",
+                    "added": [taxonomy.tags[filed]],
+                    "removed": sorted(
+                        {
+                            taxonomy.tags[t]
+                            for t in doc.get("tags") or []
+                            if t in taxonomy.inbox_tags
+                        }
+                    ),
+                }
+            )
+        except PaperlessError as error:
+            raise PartialWrite(
+                await self._stopped(document_id, error, taxonomy), applied
+            ) from None
+        try:
+            document = await self.get_document(document_id)
+        except (PaperlessError, DocumentNotFound) as error:
+            # Every change landed; only the read-back failed. Say so, and keep the record.
+            raise PartialWrite(
+                f"Document {document_id} was filed, but reading it back failed: {error} "
+                "The changes listed in the audit were made; check it in Paperless.",
+                applied,
+            ) from None
+        return {"document": document, "changes": applied}
+
+    async def _stopped(self, document_id: int, error: PaperlessError, taxonomy: Taxonomy) -> str:
+        """The part-way error: the document as Paperless now holds it, read again."""
+        head = f"Filing document {document_id} stopped part-way: {error}"
+        try:
+            now = await self._read_for_write(document_id)
+        except Exception:
+            return f"{head} Its state could not be read again; check it before filing again."
+        doc_type = now.get("document_type")
+        tags = sorted(taxonomy.tags.get(t, f"(tag {t})") for t in now.get("tags") or [])
+        return (
+            f"{head} Paperless now holds document type "
+            f"{taxonomy.document_types.get(doc_type) if doc_type else 'none'}, correspondent "
+            f"{_correspondent_name(taxonomy, now.get('correspondent')) or 'none'} and tags "
+            f"{', '.join(tags) or 'none'}. Filing it again is safe."
+        )
+
+    # @spec DACC-WR-001, DACC-WR-004, DACC-WR-005, DACC-WR-012, DACC-WR-013, DACC-WR-019
+    async def add_note(self, document_id: int, text: str) -> dict[str, Any]:
+        text = _check_note(text)
+        taxonomy = await self._taxonomy()
+        doc = await self._writable(document_id, taxonomy)
+        if self._has_note(doc, text):
+            return {"note_added": False}
+        await self._client.post(f"/api/documents/{int(document_id)}/notes/", {"note": text})
+        return {"note_added": True}
+
+    # @spec DACC-WR-015, DACC-WR-016, DACC-WR-020
+    async def add_correspondent(self, name: str) -> dict[str, Any]:
+        name = name.strip()
+        if not name:
+            raise InvalidArgument("A correspondent name cannot be empty.")
+        if len(name) > MAX_CORRESPONDENT_NAME:
+            raise InvalidArgument(
+                f"A correspondent name is at most {MAX_CORRESPONDENT_NAME} characters."
+            )
+        if any(unicodedata.category(c) == "Cc" for c in name):
+            raise InvalidArgument("A correspondent name cannot contain a control character.")
+        taxonomy = await self._taxonomy(refresh=True)
+        for existing in taxonomy.correspondents.values():
+            if existing.casefold() == name.casefold():
+                raise InvalidArgument(f"A correspondent named {existing!r} already exists.")
+        # Unowned, so every identity sees it; matching off, so Paperless never assigns it.
+        created = await self._client.post(
+            "/api/correspondents/",
+            {"name": name, "owner": None, "matching_algorithm": MATCH_NONE},
+        )
+        # The held list no longer has every correspondent: the new name must resolve at once.
+        self._lookups = None
+        try:
+            corr_id = int(created["id"])
+        except (TypeError, KeyError, ValueError):
+            raise PaperlessError(
+                f"Paperless answered the creation of {name!r} with an unexpected body; check "
+                "in Paperless whether it was created."
+            ) from None
+        # @spec DACC-AUD-008: recorded whatever happens next, since it exists now.
+        audit: dict[str, object] = {"created_correspondent": {"id": corr_id, "name": name}}
+        try:
+            stored = await self._client.get(f"/api/correspondents/{corr_id}/")
+        except PaperlessError as error:
+            raise PartialWrite(
+                f"Correspondent {name!r} was created as {corr_id}, but reading it back "
+                f"failed: {error} Check in Paperless that it is unowned with matching off.",
+                [],
+                audit=audit,
+            ) from None
+        if stored.get("owner") is not None or stored.get("matching_algorithm") != MATCH_NONE:
+            raise WriteRefused(
+                "DACC-WR-015",
+                f"Paperless created correspondent {corr_id} owned or with automatic matching "
+                "on; correct it in Paperless before using it.",
+                audit=audit,
+            )
+        return {"id": corr_id, "name": str(stored.get("name", name))}
+
 
 def _check_view_date(value: str | None) -> str | None:
     day = (value or "")[:10]
@@ -961,3 +1297,22 @@ class _Figures:
             "documents_empty": self.empty,
             "needs_review": self.review,
         }
+
+
+def _not_found(document_id: int) -> DocumentNotFound:
+    """One message for a missing document and an excluded one: neither exists here."""
+    return DocumentNotFound(f"No document with id {document_id}.")
+
+
+def _note_author(note: Mapping[str, Any]) -> str | None:
+    user = note.get("user")
+    return str(user["username"]) if isinstance(user, dict) and "username" in user else None
+
+
+# @spec DACC-WR-013
+def _check_note(text: str) -> str:
+    if not text.strip():
+        raise InvalidArgument("A note cannot be empty.")
+    if len(text) > MAX_NOTE:
+        raise InvalidArgument(f"A note is at most {MAX_NOTE} characters.")
+    return text

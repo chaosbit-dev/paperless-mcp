@@ -14,6 +14,8 @@ import jwt
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 
+from paperless_mcp.config import READ, WRITE
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
@@ -22,6 +24,8 @@ if TYPE_CHECKING:
     from paperless_mcp.config import Identity
 
 HEALTH_PATH = "/healthz"
+READ_PATH = "/mcp"
+WRITE_PATH = "/mcp/write"
 # Where the middleware leaves the caller's identity for the tools.
 IDENTITY_SCOPE_KEY = "paperless_mcp.identity"
 # A refusal line records the path, which the caller chose: bound it.
@@ -118,11 +122,24 @@ class AccessValidator:
 
 class AccessMiddleware:
     def __init__(
-        self, app: ASGIApp, validator: AccessValidator, identities: Mapping[str, Identity]
+        self,
+        app: ASGIApp,
+        validator: AccessValidator,
+        identities: Mapping[str, Mapping[str, Identity]],
     ) -> None:
         self._app = app
         self._validator = validator
+        # Mode, then lower-cased email.
         self._identities = identities
+
+    def _mode(self, path: str) -> str:
+        """The mode whose identities may call `path`.
+
+        Only the write endpoint is the write mode's, and only while a write identity exists;
+        every other path, `/mcp/write` included when there is none, is answered as the read
+        mode's, so it fails as an unknown path does.
+        """
+        return WRITE if path == WRITE_PATH and self._identities.get(WRITE) else READ
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -145,7 +162,9 @@ class AccessMiddleware:
         # @spec DACC-ACC-005
         email = claims.get("email")
         caller = email.lower() if isinstance(email, str) else None
-        identity = self._identities.get(caller) if caller is not None else None
+        # @spec DACC-ID-001
+        of_mode = self._identities.get(self._mode(scope["path"]), {})
+        identity = of_mode.get(caller) if caller is not None else None
         if identity is None:
             await self._refuse(
                 scope, receive, send, 403, "no identity for this caller", caller=caller

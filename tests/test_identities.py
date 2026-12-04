@@ -57,7 +57,6 @@ async def test_tool_calls_use_only_the_callers_token(
     ("identities", "environ"),
     [
         ([], ENVIRON),
-        ([OWNER.model_copy(update={"mode": "write"})], ENVIRON),
         ([OWNER.model_copy(update={"mode": "admin"})], ENVIRON),
         ([OWNER, OWNER.model_copy(update={"email": "Owner@Example.COM"})], ENVIRON),
         ([OWNER], {}),
@@ -101,10 +100,12 @@ def test_main_exits_non_zero_on_an_invalid_identity_map(monkeypatch: pytest.Monk
     assert exit_.value.code not in (0, None)
 
 
-def test_identity_map_is_keyed_by_lower_cased_email(settings: Settings) -> None:
+def test_identity_map_is_keyed_by_mode_then_lower_cased_email(settings: Settings) -> None:
     identities = load_identities(settings, ENVIRON)
-    assert list(identities) == ["owner@example.com"]
-    assert identities["owner@example.com"].token == "tok-reader"
+    assert {mode: list(of_mode) for mode, of_mode in identities.items()} == {
+        "read": ["owner@example.com"]
+    }
+    assert identities["read"]["owner@example.com"].token == "tok-reader"
 
 
 # @spec DACC-ID-003
@@ -121,8 +122,7 @@ async def test_startup_reads_each_identitys_permissions_with_its_own_token(
     reads = [r.token for r in fake.requests if r.path == "/api/ui_settings/"]
     assert sorted(reads) == ["tok-other", "tok-reader"]
     assert runtime.usernames == {
-        "owner@example.com": "claude-reader",
-        "other@example.com": "other-reader",
+        "read": {"owner@example.com": "claude-reader", "other@example.com": "other-reader"}
     }
 
 

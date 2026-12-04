@@ -8,15 +8,20 @@
 
 An MCP server for [Paperless-ngx](https://docs.paperless-ngx.com/). It lets a Claude session
 find documents and read their extracted custom fields — amounts, dates, providers — without
-returning document text.
+returning document text, and, on a separate endpoint, file documents from the inbox.
 
 - Each caller acts as their own Paperless user. The server can see only what that user can.
 - Five read tools: `list_schema`, `search_documents`, `get_document`, `summarize_field`,
   `run_saved_view`.
+- Three write tools, offered only at `/mcp/write` to a caller with a `write` identity:
+  `file_document` (set an inbox document's type and correspondent, leave a note, and swap its
+  `inbox` tag for `claude-filed`), `add_correspondent` and `add_note`. The server refuses
+  any write outside inbox filing: no private or excluded document, no retype of a document
+  already sent for extraction or of a sealed type, and no tag but those two.
 - Documents tagged `private`, and documents with no type, are returned as metadata only.
   Configured document types are left out entirely.
-- Served over streamable HTTP at `/mcp`, behind Cloudflare Access; the Access JWT is
-  re-validated in-process.
+- Served over streamable HTTP at `/mcp` (and `/mcp/write` while a write identity is
+  configured), behind Cloudflare Access; the Access JWT is re-validated in-process.
 
 ## Design and specs
 
@@ -35,18 +40,23 @@ Environment variables, all prefixed `PAPERLESS_MCP_`:
 | `PAPERLESS_UI_URL` | Base URL used to build the document links it returns. |
 | `ACCESS_TEAM_DOMAIN` | Cloudflare Access team domain, e.g. `team.cloudflareaccess.com`. |
 | `ACCESS_AUDIENCE` | The Access application's audience tag. |
-| `IDENTITIES` | JSON list of `{"email", "token_env", "mode"}`. `token_env` names the environment variable holding that caller's Paperless token; `mode` is `read`. |
+| `IDENTITIES` | JSON list of `{"email", "token_env", "mode"}`. `token_env` names the environment variable holding that caller's Paperless token; `mode` is `read` (served at `/mcp`) or `write` (served at `/mcp/write`). An email may hold one identity of each mode. |
 | `EXCLUDED_DOCUMENT_TYPES` | JSON list of document type names left out of every result. Default `["School Record"]`. |
+| `SEALED_DOCUMENT_TYPES` | JSON list of document type names a write may give only to an untyped document, and never change. Default `["Credit Report"]`. |
 | `ALLOWED_HOSTS` | JSON list of `Host` values the MCP endpoint answers to. |
 | `HOST`, `PORT` | Listen address. Default `0.0.0.0:8000`. |
 
-The server refuses to start, and exits non-zero, when the identity map is unusable, when an
-identity holds more than view permissions in Paperless, or when the `private` tag or an
-excluded document type does not exist. It re-checks permissions hourly and exits if they
-have grown.
+The server refuses to start, and exits non-zero, when the identity map is unusable, when a
+`read` identity holds more than view permissions in Paperless (a `write` identity may also
+hold `change_document`, `add_correspondent` and `add_note`, and nothing else), or when the
+`private` tag or an excluded or sealed document type does not exist. With a `write`
+identity, the `inbox` and `claude-filed` tags and the `Extraction` and `Extraction Retries`
+custom fields must exist too. It re-checks permissions hourly and exits if they have grown.
 
 Each tool call writes one JSON audit line to stdout: who called, which Paperless user it
-acted as, the tool, the document ids returned. Never a value, a title or a search string.
+acted as, the tool, the document ids returned. Never a value, a title, a search string or a
+note's text. A write call's line also lists each change made (by name), the rule that refused
+it, or the correspondent it created.
 A call refused before a tool runs (an unknown tool, arguments that do not fit the schema) writes
 the same line with the error class.
 

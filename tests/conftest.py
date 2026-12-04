@@ -19,7 +19,7 @@ from paperless_mcp.paperless import PaperlessClient
 from paperless_mcp.server import build_app, prepare
 from paperless_mcp.service import DocumentService
 
-from .fake_paperless import FakePaperless
+from .fake_paperless import WRITER_PERMISSIONS, FakePaperless, User
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -143,6 +143,73 @@ def settings() -> Settings:
 
 ENVIRON = {"TOKEN_OWNER": "tok-reader"}
 
+WRITER_TOKEN = "tok-writer"
+WRITE_PATH = "/mcp/write"
+INBOX, CLAUDE_FILED = 13, 14
+CREDIT_REPORT = 5
+
+
+def add_filing_data(f: FakePaperless) -> None:
+    """The writer, its tags, and an inbox covering every case the write rules distinguish.
+
+    20  untyped, in inbox
+    21  Invoice, in inbox, never extracted
+    22  EOB, in inbox, extracted (marker set)
+    23  EOB, in inbox, no marker but a failed extraction attempt (retries 2)
+    24  private EOB, in inbox
+    25  School Record, in inbox              -> excluded
+    26  EOB, already filed (no inbox)
+    27  Credit Report, in inbox, not private -> sealed type
+    """
+    f.users[WRITER_TOKEN] = User("claude-writer", permissions=list(WRITER_PERMISSIONS))
+    f.tags[INBOX] = "inbox"
+    f.tags[CLAUDE_FILED] = "claude-filed"
+    f.add_document(20, "Scan 20", document_type=None, tags=[INBOX], created="2026-11-01")
+    f.add_document(21, "Invoice 21", document_type=4, tags=[INBOX], created="2026-11-02")
+    f.add_document(
+        22,
+        "EOB 22",
+        tags=[INBOX],
+        created="2026-11-03",
+        fields={8: "ok v3 2026-11-03 haiku EOB", 9: 0, 18: "Dr. Gamma"},
+    )
+    f.add_document(23, "EOB 23", tags=[INBOX], created="2026-11-04", fields={8: None, 9: 2})
+    f.add_document(24, "Private 24", tags=[9, INBOX], created="2026-11-05")
+    f.add_document(25, "Report card 25", document_type=3, tags=[INBOX], created="2026-11-06")
+    f.add_document(26, "Filed 26", tags=[12], created="2026-11-07")
+    f.add_document(
+        27, "Credit report 27", document_type=CREDIT_REPORT, tags=[INBOX], created="2026-11-08"
+    )
+
+
+@pytest.fixture
+def writer_fake(fake: FakePaperless) -> FakePaperless:
+    add_filing_data(fake)
+    return fake
+
+
+@pytest.fixture
+async def writer(writer_fake: FakePaperless) -> AsyncIterator[DocumentService]:
+    client = PaperlessClient(
+        "http://paperless.test", WRITER_TOKEN, transport=writer_fake.transport()
+    )
+    yield DocumentService(
+        client,
+        ui_base_url=UI_URL,
+        excluded_document_types=["School Record"],
+        sealed_document_types=["Credit Report"],
+    )
+    await client.aclose()
+
+
+def with_writer(settings: Settings, email: str = "Owner@Example.com") -> Settings:
+    """`settings` with a `write` identity for `email` beside the read one."""
+    settings.identities.append(IdentityConfig(email=email, token_env="TOKEN_WRITER", mode="write"))
+    return settings
+
+
+WRITER_ENVIRON = {**ENVIRON, "TOKEN_WRITER": WRITER_TOKEN}
+
 
 class AccessKeys:
     """The Access team's signing keys, served the way Cloudflare serves them."""
@@ -235,12 +302,12 @@ async def http_client(
 
 @asynccontextmanager
 async def mcp_connect(
-    app: Starlette, token: str, *, serve: bool = True
+    app: Starlette, token: str, *, serve: bool = True, path: str = "/mcp"
 ) -> AsyncIterator[tuple[ClientSession, Any]]:
     """An MCP client session over streamable HTTP, with the server's initialize result."""
     async with (
         http_client(app, token, serve=serve) as client,
-        streamable_http_client(f"http://{HOST}/mcp", http_client=client) as (read, write),
+        streamable_http_client(f"http://{HOST}{path}", http_client=client) as (read, write),
         ClientSession(read, write) as session,
     ):
         yield session, await session.initialize()
@@ -248,10 +315,10 @@ async def mcp_connect(
 
 @asynccontextmanager
 async def mcp_session(
-    app: Starlette, token: str, *, serve: bool = True
+    app: Starlette, token: str, *, serve: bool = True, path: str = "/mcp"
 ) -> AsyncIterator[ClientSession]:
     """An MCP client session as the caller the token names."""
-    async with mcp_connect(app, token, serve=serve) as (session, _):
+    async with mcp_connect(app, token, serve=serve, path=path) as (session, _):
         yield session
 
 

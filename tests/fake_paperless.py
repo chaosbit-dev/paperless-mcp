@@ -9,6 +9,11 @@ a convenient fake would be:
   widening. Every parameter accepted here was confirmed against Paperless 3.4.2.
 - A custom field that is attached with no value matches `exists` and `isnull`, as it does
   in Paperless.
+- A write is held to the same standard: an unknown body key, or a bulk-edit method other
+  than the three filing methods, is an `AssertionError`. The write routes, their body keys
+  and their permission checks follow Paperless 3.4.2 (`documents/views.py` BulkEditView and
+  the `notes` action, `documents/serialisers.py` BulkEditSerializer and
+  OwnedObjectSerializer.create).
 """
 
 from __future__ import annotations
@@ -17,9 +22,12 @@ import json
 import re
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx2
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 CONTENT_SENTINEL = "SECRET-BODY-TEXT"
 
@@ -49,6 +57,18 @@ DOCUMENT_PARAMS = {
 }
 ORDERINGS = {"created", "-created", "added", "-added"}
 
+BULK_EDIT_KEYS = {"documents", "method", "parameters"}
+# The filing methods and their parameters; Paperless has others the server must never use.
+BULK_EDIT_METHODS = {
+    "set_document_type": {"document_type"},
+    "set_correspondent": {"correspondent"},
+    "modify_tags": {"add_tags", "remove_tags"},
+}
+NOTE_KEYS = {"note"}
+CORRESPONDENT_KEYS = {"name", "owner", "matching_algorithm", "match", "is_insensitive"}
+MATCH_NONE = 0
+MATCH_AUTO = 6
+
 VIEW_PERMISSIONS = [
     "view_document",
     "view_tag",
@@ -59,6 +79,7 @@ VIEW_PERMISSIONS = [
     "view_note",
     "view_uisettings",
 ]
+WRITER_PERMISSIONS = [*VIEW_PERMISSIONS, "change_document", "add_correspondent", "add_note"]
 
 
 @dataclass
@@ -68,6 +89,8 @@ class Request:
     token: str
     accept: str
     returned_ids: list[int] = field(default_factory=list)
+    method: str = "GET"
+    body: Any = None
 
 
 @dataclass
@@ -81,7 +104,13 @@ class FakePaperless:
     def __init__(self) -> None:
         self.users: dict[str, User] = {"tok-reader": User("claude-reader")}
         self.tags = {9: "private", 10: "needs-review", 11: "Tax 2025", 12: "Medical"}
-        self.document_types = {1: "EOB", 2: "Form 1098", 3: "School Record", 4: "Invoice"}
+        self.document_types = {
+            1: "EOB",
+            2: "Form 1098",
+            3: "School Record",
+            4: "Invoice",
+            5: "Credit Report",
+        }
         self.correspondents = {1: "Acme Health", 2: "Mortgage Servicer"}
         self.custom_fields: dict[int, tuple[str, str]] = {
             8: ("Extraction", "string"),
@@ -104,6 +133,21 @@ class FakePaperless:
         self.ui_settings_body: Any = None
         # Fail only document list requests for this page number or later.
         self.fail_documents_from_page: int | None = None
+        # Correspondent attributes beyond the name: owner and matching.
+        self.correspondent_attrs: dict[int, dict[str, Any]] = {}
+        # Fail one kind of write: a bulk-edit method name, "notes" or "correspondents".
+        # An HTTP status fails it unapplied; "applied-timeout" applies it, then times out.
+        self.fail_writes: dict[str, int | str] = {}
+        # Paperless ignoring the owner given on create (it defaults to the caller).
+        self.create_ignores_owner = False
+        # Called with (document id, how many times it has been read) after each detail read.
+        self.after_detail_read: Callable[[int, int], None] | None = None
+        # Answer a document's detail reads with this status from the given read on:
+        # (status, first failing read number).
+        self.fail_detail_reads: tuple[int, int] | None = None
+        # Answer every single-correspondent read with this status.
+        self.fail_correspondent_reads: int | None = None
+        self._detail_reads: dict[int, int] = {}
 
     # -- building data -----------------------------------------------------------------
 
@@ -179,6 +223,13 @@ class FakePaperless:
     def document_requests(self) -> list[Request]:
         return [r for r in self.requests if r.path.startswith("/api/documents/")]
 
+    @property
+    def writes(self) -> list[Request]:
+        return [r for r in self.requests if r.method != "GET"]
+
+    def document(self, doc_id: int) -> dict[str, Any]:
+        return next(d for d in self.documents if d["id"] == doc_id)
+
     def returned_document_ids(self) -> set[int]:
         """Every document id Paperless sent the server, across all requests."""
         return {i for r in self.requests for i in r.returned_ids}
@@ -196,12 +247,18 @@ class FakePaperless:
         token = request.headers.get("authorization", "").removeprefix("Token ")
         params = dict(request.url.params)
         record = Request(request.url.path, params, token, request.headers.get("accept", ""))
+        record.method = request.method
+        if request.method != "GET":
+            record.body = json.loads(request.content or b"null")
         self.requests.append(record)
         user = self.users.get(token)
         if user is None:
             return httpx2.Response(401, json={"detail": "Invalid token."})
 
         path = request.url.path
+        if request.method == "POST":
+            return self._write(path, record.body, user, request)
+        assert request.method == "GET", f"fake Paperless has no {request.method} route {path}"
         if path == "/api/ui_settings/" and self.ui_settings_body is not None:
             return httpx2.Response(200, json=self.ui_settings_body)
         if path == "/api/ui_settings/":
@@ -222,9 +279,7 @@ class FakePaperless:
             "/api/document_types/": [
                 {"id": i, "name": n, "owner": None} for i, n in self.document_types.items()
             ],
-            "/api/correspondents/": [
-                {"id": i, "name": n, "owner": None} for i, n in self.correspondents.items()
-            ],
+            "/api/correspondents/": [self._correspondent(i) for i in self.correspondents],
             "/api/custom_fields/": [
                 {"id": i, "name": n, "data_type": t, "extra_data": {}, "document_count": 0}
                 for i, (n, t) in self.custom_fields.items()
@@ -236,15 +291,126 @@ class FakePaperless:
             return self._page(taxonomy[path], params)
         if path == "/api/documents/":
             return self._list_documents(params, record)
+        match = re.fullmatch(r"/api/correspondents/(\d+)/", path)
+        if match:
+            self._check_params(params, set())
+            if self.fail_correspondent_reads is not None:
+                return httpx2.Response(self.fail_correspondent_reads, json={"detail": "error"})
+            if int(match[1]) not in self.correspondents:
+                return httpx2.Response(404, json={"detail": "Not found."})
+            return httpx2.Response(200, json=self._correspondent(int(match[1])))
         match = re.fullmatch(r"/api/documents/(\d+)/", path)
         if match:
             self._check_params(params, {"fields"})
             for doc in self.documents:
                 if doc["id"] == int(match[1]):
                     record.returned_ids.append(doc["id"])
-                    return httpx2.Response(200, json=self._project(doc, params))
+                    response = httpx2.Response(200, json=self._project(doc, params))
+                    reads = self._detail_reads.get(doc["id"], 0) + 1
+                    self._detail_reads[doc["id"]] = reads
+                    failing = self.fail_detail_reads
+                    if failing is not None and reads >= failing[1]:
+                        return httpx2.Response(failing[0], json={"detail": "error"})
+                    if self.after_detail_read is not None:
+                        self.after_detail_read(doc["id"], reads)
+                    return response
             return httpx2.Response(404, json={"detail": "Not found."})
         raise AssertionError(f"fake Paperless has no route {path}")
+
+    def _correspondent(self, corr_id: int) -> dict[str, Any]:
+        attrs = {"owner": None, "matching_algorithm": MATCH_NONE, "match": ""}
+        attrs.update(self.correspondent_attrs.get(corr_id, {}))
+        return {"id": corr_id, "name": self.correspondents[corr_id], **attrs}
+
+    # -- writes ------------------------------------------------------------------------
+
+    def _write(self, path: str, body: Any, user: User, request: httpx2.Request) -> httpx2.Response:
+        assert isinstance(body, dict), "Paperless write bodies are JSON objects"
+        if path == "/api/documents/bulk_edit/":
+            unknown = set(body) - BULK_EDIT_KEYS
+            assert not unknown, f"bulk_edit body has unknown keys {unknown}"
+            method = body["method"]
+            assert method in BULK_EDIT_METHODS, f"the server must not use bulk_edit {method}"
+            params = body["parameters"]
+            assert set(params) == BULK_EDIT_METHODS[method], f"{method} parameters {params}"
+            if "change_document" not in user.permissions:
+                return httpx2.Response(403, text="Insufficient permissions")
+            return self._apply(method, request, lambda: self._bulk_edit(body))
+        match = re.fullmatch(r"/api/documents/(\d+)/notes/", path)
+        if match:
+            unknown = set(body) - NOTE_KEYS
+            assert not unknown, f"note body has unknown keys {unknown}"
+            # The notes action checks add_note globally and change_document on the document.
+            if not {"add_note", "change_document"} <= set(user.permissions):
+                return httpx2.Response(403, text="Insufficient permissions to create notes")
+            doc = self.document(int(match[1]))
+            return self._apply("notes", request, lambda: self._add_note(doc, body, user))
+        if path == "/api/correspondents/":
+            unknown = set(body) - CORRESPONDENT_KEYS
+            assert not unknown, f"correspondent body has unknown keys {unknown}"
+            if "add_correspondent" not in user.permissions:
+                return httpx2.Response(403, json={"detail": "Permission denied."})
+            return self._apply("correspondents", request, lambda: self._create(body, user))
+        raise AssertionError(f"fake Paperless has no POST route {path}")
+
+    def _apply(
+        self, kind: str, request: httpx2.Request, apply: Callable[[], httpx2.Response]
+    ) -> httpx2.Response:
+        failure = self.fail_writes.get(kind)
+        if isinstance(failure, int):
+            return httpx2.Response(failure, json={"detail": "error"})
+        response = apply()
+        if failure == "applied-timeout":
+            raise httpx2.ReadTimeout("timed out", request=request)
+        return response
+
+    def _bulk_edit(self, body: dict[str, Any]) -> httpx2.Response:
+        params = body["parameters"]
+        if body["method"] == "modify_tags":
+            for tag in [*params["add_tags"], *params["remove_tags"]]:
+                if tag not in self.tags:
+                    return httpx2.Response(400, json={"add_tags": ["Some tags don't exist"]})
+        for doc_id in body["documents"]:
+            doc = self.document(doc_id)
+            if body["method"] == "set_document_type":
+                doc["document_type"] = params["document_type"]
+            elif body["method"] == "set_correspondent":
+                doc["correspondent"] = params["correspondent"]
+            else:
+                kept = [t for t in doc["tags"] if t not in params["remove_tags"]]
+                doc["tags"] = kept + [t for t in params["add_tags"] if t not in kept]
+        return httpx2.Response(200, json={"result": "OK"})
+
+    @staticmethod
+    def _add_note(doc: dict[str, Any], body: dict[str, Any], user: User) -> httpx2.Response:
+        doc["notes"].append(
+            {
+                "id": 1000 * doc["id"] + len(doc["notes"]),
+                "note": body["note"],
+                "created": "2026-12-04T12:00:00Z",
+                "user": {"id": 8, "username": user.username},
+            }
+        )
+        return httpx2.Response(200, json=doc["notes"])
+
+    def _create(self, body: dict[str, Any], user: User) -> httpx2.Response:
+        # Paperless defaults the owner to the caller unless the request names one.
+        owner = 8 if "owner" not in body or self.create_ignores_owner else body["owner"]
+        if any(
+            n == body["name"] and self._correspondent(i)["owner"] == owner
+            for i, n in self.correspondents.items()
+        ):
+            return httpx2.Response(
+                400, json={"error": "Object violates owner / name unique constraint"}
+            )
+        corr_id = max(self.correspondents, default=0) + 1
+        self.correspondents[corr_id] = body["name"]
+        self.correspondent_attrs[corr_id] = {
+            "owner": owner,
+            "matching_algorithm": body.get("matching_algorithm", MATCH_AUTO),
+            "match": body.get("match", ""),
+        }
+        return httpx2.Response(201, json=self._correspondent(corr_id))
 
     @staticmethod
     def _check_params(params: dict[str, str], allowed: set[str]) -> None:
