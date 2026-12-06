@@ -2,11 +2,15 @@
 # read it from `main` only. The first pattern a path matches decides its tier; a path no pattern names is tier 1.
 version: 1
 patterns:
-  # Image build inputs: the base image is pinned by digest, and build-push.yml pushes to the registry.
+  # Image build input: the base image is pinned by digest.
   - {pattern: "Dockerfile", tier: 2}
+  # Image build input: decides what enters the build context.
   - {pattern: ".dockerignore", tier: 2}
+  # Image build input: dependencies and project metadata.
   - {pattern: "pyproject.toml", tier: 2}
+  # Image build input: the locked dependency versions.
   - {pattern: "uv.lock", tier: 2}
+  # build-push.yml pushes the image to the registry.
   - {pattern: ".github/**", tier: 2}
   # Cloudflare Access JWT validation in-process: audience, signature, key refresh.
   - {pattern: "src/paperless_mcp/access.py", tier: 2}
@@ -20,10 +24,15 @@ patterns:
   - {pattern: "src/paperless_mcp/paperless.py", tier: 2}
   # Mounts the validator, the /mcp and /mcp/write endpoints, and transport_security.
   - {pattern: "src/paperless_mcp/server.py", tier: 2}
-  # Tests that guard the trust boundary above.
+  # Guards Access JWT validation.
   - {pattern: "tests/test_access.py", tier: 2}
+  # Guards the identity map and per-identity permissions.
   - {pattern: "tests/test_identities.py", tier: 2}
+  # Guards the permission rules and private-tag withholding.
   - {pattern: "tests/test_rules.py", tier: 2}
+  # Guards that writes stay limited to inbox filing.
   - {pattern: "tests/test_writes.py", tier: 2}
+  # Guards the /mcp/write endpoint.
   - {pattern: "tests/test_write_endpoint.py", tier: 2}
+  # Guards the deployed server's configuration.
   - {pattern: "tests/test_deploy.py", tier: 2}
