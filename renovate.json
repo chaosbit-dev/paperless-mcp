@@ -1,0 +1,59 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    ":dependencyDashboard",
+    ":semanticCommits"
+  ],
+  "timezone": "America/Chicago",
+  "prConcurrentLimit": 3,
+  "prHourlyLimit": 0,
+  "minimumReleaseAge": "7 days",
+  "commitMessagePrefix": "chore(deps):",
+  "dependencyDashboardTitle": "Renovate — outstanding dependency updates",
+  "description": [
+    "Renovate runs from a CENTRAL workflow in a separate private infrastructure repo — there is no renovate.yml in this repo. This file says only WHAT to update here; the runner, its schedule and its credentials live there. Removing this repo from that workflow's repository list silently stops all updates here.",
+    "Division of labour with cluster scanning: Trivy Operator scans the image this repo builds once it is RUNNING on the cluster, including base-OS CVEs. Renovate covers the source side Trivy structurally cannot see — the workflow supply chain, and base images before they ship.",
+    "There is no `schedule` here on purpose: the central runner is fired by a cron, and that cron IS the schedule. A second gate here lets GitHub's scheduler drift silently veto every non-security update.",
+    "Evidence from the sibling repos (2026-09): the cron asks for 10:17 UTC but GitHub started it at 15:52 UTC and 16:22 UTC on consecutive Mondays, both outside an old '* 4-7 * * 1' window, and two weeks of non-security updates were skipped with a green workflow. To change timing, change the cron in the central runner.",
+    "minimumReleaseAge holds every non-security update until the release is 7 days old. vulnerabilityAlerts sets it back to null so [SECURITY] PRs (GitHub alerts and OSV) are never held; that is already Renovate's default for vulnerabilityAlerts, and it is written out here so the exemption is visible. Do not add minimumReleaseAge to a packageRule without the same security exemption.",
+    "Merging a change to main builds and publishes a new image, and the deployment picks that image up automatically. Treat a Renovate PR here as a release."
+  ],
+  "packageRules": [
+    {
+      "description": "Hold the python Docker image below 3.15: cffi, cryptography, pydantic-core, rpds-py and librt (dev, via mypy) are compiled dependencies in uv.lock, and a 3.15 image would build any without a cp315 or abi3 wheel from source, which needs a C compiler and Rust. Remove this rule once every compiled dependency in uv.lock ships a cp315 or abi3 wheel.",
+      "matchPackageNames": [
+        "python"
+      ],
+      "allowedVersions": "<3.15"
+    },
+    {
+      "description": "Pin GitHub Actions to a commit SHA, matching the convention in our other repos. Actions never become a running container image, so Trivy never sees them, yet they execute with this repo's token and registry credentials.",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "pinDigests": true,
+      "groupName": "github actions"
+    },
+    {
+      "description": "Base images get their OWN PR, never grouped. A Python minor bump is a judgement call rather than a routine patch, and multi-stage builder/runtime stages must move together or the build breaks in a way CI catches late.",
+      "matchManagers": [
+        "dockerfile"
+      ],
+      "groupName": null,
+      "labels": [
+        "needs-judgement"
+      ]
+    }
+  ],
+  "vulnerabilityAlerts": {
+    "labels": [
+      "security"
+    ],
+    "schedule": [
+      "at any time"
+    ],
+    "minimumReleaseAge": null
+  },
+  "osvVulnerabilityAlerts": true
+}
