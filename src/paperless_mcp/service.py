@@ -54,6 +54,12 @@ MAX_LIMIT = 100
 MAX_STRING = 500
 # The most documents one propose_changes or apply_changes call names.
 MAX_PLAN = 100
+# Paperless 3.4.2's own limits on a custom-field value (documents/serialisers.py
+# CustomFieldInstanceSerializer.validate, documents/models.py CustomFieldInstance): a value
+# over them passes the server's checks and then fails mid-apply, after earlier writes.
+MAX_FIELD_STRING = 128  # value_text, CharField(max_length=128)
+MAX_FIELD_URL = 200  # value_url, a Django URLField's default max_length
+INT32 = (-(2**31), 2**31 - 1)  # value_int, held to the PostgreSQL integer range
 # A note reads back whole: no longer than the length any returned string is cut to.
 MAX_NOTE = MAX_STRING
 MAX_CORRESPONDENT_NAME = 128
@@ -1376,6 +1382,14 @@ class DocumentService:
             raise refuse("DACC-WR-033", "the document has no document type.")
         if kind in taxonomy.sealed_types:
             raise refuse("DACC-WR-033", "the document has a sealed type.")
+        if _holds_document_link(doc, taxonomy):
+            # Every held value is re-sent (DACC-WR-024), and Paperless re-applies a re-sent
+            # link to each linked document: it changes documents this call never checked.
+            raise refuse(
+                "DACC-WR-033",
+                "the document holds a document link value (Related Documents); writing it "
+                "would also change every document it links to.",
+            )
         if expected_modified and doc.get("modified") != entry.expected_modified:
             raise refuse("DACC-WR-023", "the document changed since the preview.")
         return doc
@@ -1484,12 +1498,11 @@ class DocumentService:
             attempt = _Attempt(entry, difference, names, self._correction_note(names))
             attempt.note_held = self._has_note(doc, attempt.note)
             try:
-                # The answer is the whole document, `content` included, unless trimmed: ask
-                # for the id alone. The answer is discarded either way.
+                # No `fields` parameter: Paperless 3.4.2 builds the PATCH's input serializer
+                # through it too, so `fields=id` would drop `created` and `custom_fields` and
+                # make the write a silent no-op. The answer (the whole document) is discarded.
                 await self._client.patch(
-                    f"/api/documents/{entry.id}/",
-                    self._patch_body(entry, doc, difference),
-                    {"fields": "id"},
+                    f"/api/documents/{entry.id}/", self._patch_body(entry, doc, difference)
                 )
                 attempt.patched = True
                 if not attempt.note_held:
@@ -1683,10 +1696,15 @@ def _check_value(position: int, field: CustomField, value: Any) -> Any:
     if isinstance(value, str) and len(value) > MAX_STRING:
         raise bad(f"is longer than {MAX_STRING} characters.")
     fits: bool
+    if kind == "string" and isinstance(value, str) and len(value) > MAX_FIELD_STRING:
+        raise bad(f"is longer than the {MAX_FIELD_STRING} characters Paperless keeps for it.")
+    if kind == "url" and isinstance(value, str) and len(value) > MAX_FIELD_URL:
+        raise bad(f"is longer than the {MAX_FIELD_URL} characters Paperless keeps for it.")
     if kind in ("string", "longtext", "url"):
         fits = isinstance(value, str)
     elif kind == "integer":
         fits = isinstance(value, int) and not isinstance(value, bool)
+        fits = fits and INT32[0] <= value <= INT32[1]
     elif kind == "float":
         fits = isinstance(value, (int, float)) and not isinstance(value, bool)
         fits = fits and math.isfinite(value)
@@ -1728,6 +1746,23 @@ def _stored_form(field: CustomField, value: Any) -> Any:
     if field.data_type == "select":
         return next(ident for ident, label in field.options.items() if label == value)
     return value
+
+
+# @spec DACC-WR-033, DACC-WR-024
+def _holds_document_link(doc: Mapping[str, Any], taxonomy: Taxonomy) -> bool:
+    """Whether the document holds a non-empty document link value.
+
+    Only a document link holds a list, so a list also counts when the field's type is not
+    known to this identity. An empty or null link is re-sent harmlessly.
+    """
+    for held in doc.get("custom_fields") or []:
+        value = held.get("value")
+        field = taxonomy.fields.get(held.get("field"))
+        if isinstance(value, list) and value:
+            return True
+        if field is not None and field.data_type == "documentlink" and value:
+            return True
+    return False
 
 
 def _private(doc: Mapping[str, Any], taxonomy: Taxonomy) -> bool:

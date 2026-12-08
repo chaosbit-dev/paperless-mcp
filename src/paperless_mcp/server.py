@@ -528,8 +528,9 @@ def build_app(
                 "values in the form get_document returns them (a monetary value is "
                 '{"amount": "120.50", "currency": "USD"}, a select field its label, a date '
                 "YYYY-MM-DD); give created, fields or both. Works on documents in or out of the "
-                "inbox, but not private, excluded, untyped or sealed-type ones, and never on "
-                "Extraction or Extraction Retries; one refused entry refuses the whole call. "
+                "inbox, but not private, excluded, untyped or sealed-type ones or ones holding "
+                "a document link (Related Documents) value, and never on Extraction or "
+                "Extraction Retries; one refused entry refuses the whole call. "
                 "Returns plan (pass it unchanged to apply_changes) and diff (the stored and "
                 "intended value of each field that would change)."
             ),

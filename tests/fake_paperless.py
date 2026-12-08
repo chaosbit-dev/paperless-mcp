@@ -14,12 +14,16 @@ a convenient fake would be:
   and their permission checks follow Paperless 3.4.2 (`documents/views.py` BulkEditView and
   the `notes` action, `documents/serialisers.py` BulkEditSerializer and
   OwnedObjectSerializer.create).
-- The document PATCH (`created` and `custom_fields`, under `change_document`) is modelled on
-  Paperless's DocumentSerializer, from its documented behaviour: `custom_fields` replaces
-  the document's whole list, so a value left out of it is gone. This one route has NOT yet
-  been checked against the 3.4.2 source (the authoring session could not read it); see the
-  pull request that added it. `modified` moves only on that PATCH and through `touch`: whether
-  a note or a bulk edit moves it in Paperless is unverified, so the fake does not model it.
+- The document PATCH (`created` and `custom_fields`, under `change_document`) follows 3.4.2
+  (`documents/views.py` DocumentViewSet.get_serializer and update, `documents/serialisers.py`
+  DynamicFieldsModelSerializer and CustomFieldInstanceSerializer, `documents/bulk_edit.py`
+  reflect_doclinks): `custom_fields` replaces the document's whole list, so a value left out
+  of it is gone; a `fields` query parameter trims the *input* as well as the answer, so a
+  field it leaves out is silently not written while `modified` still moves; a string value
+  over 128 characters or an integer outside int32 is a 400; and a document link value sent
+  moves the `modified` of every linked document (the fake does not write the back-link).
+  `modified` moves only on that PATCH and through `touch`: whether a note or a bulk edit
+  moves it in Paperless is unverified, so the fake does not model it.
 """
 
 from __future__ import annotations
@@ -411,6 +415,17 @@ class FakePaperless:
         kind = f"patch:{doc_id}" if f"patch:{doc_id}" in self.fail_writes else "patch"
         params = dict(request.url.params)
         self._check_params(params, {"fields"})
+        if "fields" in params:
+            # DynamicFieldsModelSerializer drops every unlisted field from the input too.
+            wanted = params["fields"].split(",")
+            body = {k: v for k, v in body.items() if k in wanted}
+        for entry in body.get("custom_fields", []):
+            data_type = self.custom_fields[entry["field"]][1]
+            value = entry["value"]
+            if data_type == "string" and isinstance(value, str) and len(value) > 128:
+                return httpx2.Response(400, json={"custom_fields": ["too long"]})
+            if data_type == "integer" and isinstance(value, int) and not -(2**31) <= value < 2**31:
+                return httpx2.Response(400, json={"custom_fields": ["out of range"]})
         return self._apply(kind, request, lambda: self._change(doc, body, params))
 
     def _change(
@@ -421,6 +436,12 @@ class FakePaperless:
         if "custom_fields" in body:
             # Whole-list replacement: a field left out is removed.
             doc["custom_fields"] = [dict(e) for e in body["custom_fields"]]
+            for entry in body["custom_fields"]:
+                if self.custom_fields[entry["field"]][1] == "documentlink":
+                    # reflect_doclinks: each linked document gets the link back and moves.
+                    for target in entry["value"] or []:
+                        self.touch(target)
+        # auto_now: `modified` moves even when `fields` left nothing to write.
         doc["modified"] = self._stamp()
         # Whole document, content included, unless `fields` trims it.
         return httpx2.Response(200, json=self._project(doc, params))

@@ -420,6 +420,9 @@ BAD_ENTRIES: list[tuple[str, list[Any]]] = [
     ("Extraction Retries", [{"id": 1, "fields": {" extraction retries ": 0}}]),
     ("null value", [{"id": 1, "fields": {"Provider": None}}]),
     ("long string", [{"id": 1, "fields": {"Provider": "x" * 501}}]),
+    ("string over Paperless's 128", [{"id": 1, "fields": {"Provider": "x" * 129}}]),
+    ("integer over int32", [{"id": 1, "fields": {"Page Count": 2**31}}]),
+    ("integer under int32", [{"id": 1, "fields": {"Page Count": -(2**31) - 1}}]),
     ("string in an integer field", [{"id": 1, "fields": {"Page Count": "3"}}]),
     ("bool in an integer field", [{"id": 1, "fields": {"Page Count": True}}]),
     ("bad date value", [{"id": 1, "fields": {"Date of Service": "02/02/2026"}}]),
@@ -899,13 +902,18 @@ async def test_nothing_is_claimed_applied_when_the_failed_document_cannot_be_rea
 # -- review round 2 ----------------------------------------------------------------------
 
 
-# @spec DACC-WR-014
-async def test_the_patch_asks_for_the_id_alone_so_content_is_not_requested(
+# @spec DACC-TOOL-014, DACC-WR-014
+async def test_the_patch_sends_no_fields_parameter_so_the_write_lands(
     writer: DocumentService, writer_fake: FakePaperless
 ) -> None:
-    await writer.apply_changes(await plan_of(writer, {"id": 26, "created": "2026-01-01"}))
+    # Paperless 3.4.2 trims the PATCH's input by `fields` as well as its answer, so
+    # `fields=id` made every apply a silent no-op that still moved `modified`.
+    plan = await plan_of(writer, {"id": 26, "created": "2026-01-01", "fields": {"Provider": "P"}})
+    await writer.apply_changes(plan)
     (patch,) = patches(writer_fake)
-    assert patch.params == {"fields": "id"}
+    assert patch.params == {}
+    assert writer_fake.document(26)["created"] == "2026-01-01"
+    assert writer_fake.document(26)["custom_fields"] == [{"field": 18, "value": "P"}]
 
 
 # @spec DACC-WR-025, DACC-WR-035, DACC-AUD-002
@@ -919,3 +927,83 @@ async def test_an_error_body_that_echoes_the_value_never_reaches_the_message_or_
         await writer.apply_changes(plan)
     assert SENTINEL not in str(caught.value)
     assert SENTINEL not in repr(caught.value.applied)
+
+
+# -- operator finish ---------------------------------------------------------------------
+
+
+# @spec DACC-WR-024
+async def test_the_fake_writes_nothing_a_fields_parameter_leaves_out_but_moves_modified(
+    writer_fake: FakePaperless,
+) -> None:
+    client = PaperlessClient(
+        "http://paperless.test", WRITER_TOKEN, transport=writer_fake.transport()
+    )
+    before = writer_fake.document(26)
+    created, modified = before["created"], before["modified"]
+    await client.patch("/api/documents/26/", {"created": "2026-01-01"}, {"fields": "id"})
+    assert writer_fake.document(26)["created"] == created
+    assert writer_fake.document(26)["modified"] != modified
+    await client.aclose()
+
+
+# @spec DACC-WR-038, DACC-VAL-001
+async def test_values_at_paperless_limits_are_written(
+    writer: DocumentService, writer_fake: FakePaperless
+) -> None:
+    plan = await plan_of(
+        writer, {"id": 26, "fields": {"Provider": "x" * 128, "Page Count": 2**31 - 1}}
+    )
+    await writer.apply_changes(plan)
+    assert writer_fake.document(26)["custom_fields"] == [
+        {"field": 18, "value": "x" * 128},
+        {"field": 20, "value": 2**31 - 1},
+    ]
+
+
+def _link(fake: FakePaperless, doc_id: int, value: Any) -> None:
+    fake.custom_fields[40] = ("Related Documents", "documentlink")
+    fake.document(doc_id)["custom_fields"].append({"field": 40, "value": value})
+
+
+# @spec DACC-WR-033, DACC-WR-024, DACC-WR-031, DACC-WR-035
+@pytest.mark.parametrize("tool", ["propose_changes", "apply_changes"])
+async def test_a_document_holding_a_document_link_refuses_the_whole_call(
+    writer: DocumentService, writer_fake: FakePaperless, tool: str
+) -> None:
+    # Re-sending a held link (DACC-WR-024) makes Paperless write it back onto every linked
+    # document, moving their `modified`: documents the call never checked, even private ones.
+    plan = await plan_of(
+        writer, {"id": 1, "created": "2026-01-02"}, {"id": 2, "created": "2026-01-02"}
+    )
+    _link(writer_fake, 2, [PRIVATE])
+    linked = writer_fake.document(PRIVATE)["modified"]
+    if tool == "propose_changes":
+        call = writer.propose_changes(
+            [{"id": 1, "created": "2026-01-02"}, {"id": 2, "created": "2026-01-02"}]
+        )
+    else:
+        call = writer.apply_changes(plan)
+    with pytest.raises(WriteRefused) as caught:
+        await call
+    assert caught.value.rule == "DACC-WR-033"
+    message = str(caught.value)
+    assert "Entry 2 (document 2)" in message
+    assert "document link" in message
+    assert str(PRIVATE) not in message
+    assert writer_fake.writes == []
+    assert writer_fake.document(PRIVATE)["modified"] == linked
+
+
+# @spec DACC-WR-033, DACC-WR-024
+@pytest.mark.parametrize("empty", [None, []])
+async def test_an_empty_document_link_is_not_refused_and_is_re_sent_as_stored(
+    writer: DocumentService, writer_fake: FakePaperless, empty: Any
+) -> None:
+    _link(writer_fake, 26, empty)
+    await writer.apply_changes(await plan_of(writer, {"id": 26, "fields": {"Provider": "P"}}))
+    (patch,) = patches(writer_fake)
+    assert patch.body["custom_fields"] == [
+        {"field": 40, "value": empty},
+        {"field": 18, "value": "P"},
+    ]
