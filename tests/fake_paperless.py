@@ -18,7 +18,8 @@ a convenient fake would be:
   Paperless's DocumentSerializer, from its documented behaviour: `custom_fields` replaces
   the document's whole list, so a value left out of it is gone. This one route has NOT yet
   been checked against the 3.4.2 source (the authoring session could not read it); see the
-  pull request that added it.
+  pull request that added it. `modified` moves only on that PATCH and through `touch`: whether
+  a note or a bulk edit moves it in Paperless is unverified, so the fake does not model it.
 """
 
 from __future__ import annotations
@@ -443,11 +444,10 @@ class FakePaperless:
             else:
                 kept = [t for t in doc["tags"] if t not in params["remove_tags"]]
                 doc["tags"] = kept + [t for t in params["add_tags"] if t not in kept]
-            doc["modified"] = self._stamp()
         return httpx2.Response(200, json={"result": "OK"})
 
-    def _add_note(self, doc: dict[str, Any], body: dict[str, Any], user: User) -> httpx2.Response:
-        doc["modified"] = self._stamp()
+    @staticmethod
+    def _add_note(doc: dict[str, Any], body: dict[str, Any], user: User) -> httpx2.Response:
         doc["notes"].append(
             {
                 "id": 1000 * doc["id"] + len(doc["notes"]),

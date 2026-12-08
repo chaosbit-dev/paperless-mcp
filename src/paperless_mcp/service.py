@@ -1461,6 +1461,14 @@ class DocumentService:
             try:
                 doc = await self._read_for_write(entry.id, CHANGE_FIELDS)
             except (PaperlessError, DocumentNotFound) as error:
+                if not any(r["fields_changed"] for r in results):
+                    # @spec DACC-WR-041: no document has been written yet, so this is still
+                    # the check: not found is a missing id, any other failure the plain error.
+                    if isinstance(error, DocumentNotFound):
+                        raise _refusal(
+                            entry, "DACC-WR-005", "no document with that id exists."
+                        ) from None
+                    raise
                 raise await self._stopped_apply(
                     entries, results, index, f"reading it failed: {error}"
                 ) from None
@@ -1521,7 +1529,8 @@ class DocumentService:
                 now = await self._read_for_write(entry.id, CHANGE_FIELDS)
             except (PaperlessError, DocumentNotFound):
                 state = "it could not be read again; check it in Paperless."
-                fields = attempt.names if attempt.patched else []
+                # Whether the PATCH landed is not known, so nothing is claimed as applied.
+                fields = []
             else:
                 left = set(attempt.names) & self._difference(entry, now).names_set()
                 fields = [n for n in attempt.names if n not in left]
@@ -1629,6 +1638,12 @@ class _Figures:
         }
 
 
+def _refusal(entry: _Entry, rule: str, reason: str) -> WriteRefused:
+    return WriteRefused(
+        rule, f"Entry {entry.position} (document {entry.id}) was refused under {rule}: {reason}"
+    )
+
+
 def _ids_text(ids: Sequence[int]) -> str:
     return ", ".join(str(i) for i in ids) or "none"
 
@@ -1692,9 +1707,9 @@ def _check_value(position: int, field: CustomField, value: Any) -> Any:
     elif kind == "select":
         fits = isinstance(value, str) and value in field.options.values()
     elif kind == "documentlink":
-        fits = isinstance(value, list) and all(
-            isinstance(i, int) and not isinstance(i, bool) for i in value
-        )
+        # Paperless also writes the reverse link onto each linked document, which would
+        # change documents the call never checked.
+        raise bad("is for a document link field, which this server does not write.")
     else:
         raise bad("is for a data type this server does not write.")
     if not fits:

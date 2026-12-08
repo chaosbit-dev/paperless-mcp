@@ -822,3 +822,75 @@ async def test_a_refused_call_records_the_refusing_rule(
     assert line["error"] == "WriteRefused"
     assert line["refused_by"] == rule
     assert line["ok"] is False
+
+
+# -- review round 1 ----------------------------------------------------------------------
+
+
+# @spec DACC-WR-014, DACC-WR-028, DACC-WR-033, DACC-WR-038
+async def test_a_document_link_field_is_never_written(
+    writer: DocumentService, writer_fake: FakePaperless
+) -> None:
+    # Paperless writes the reverse link onto each linked document, so a plan could change
+    # documents the call never checked (private, excluded, sealed or untyped ones).
+    writer_fake.custom_fields[40] = ("Related", "documentlink")
+    with pytest.raises(InvalidArgument) as caught:
+        await writer.propose_changes([{"id": 1, "fields": {"Related": [PRIVATE]}}])
+    assert "Entry 1" in str(caught.value)
+    assert writer_fake.document_requests == []
+
+
+# @spec DACC-WR-041, DACC-WR-028
+async def test_a_first_document_that_vanishes_before_its_write_is_a_missing_id(
+    writer: DocumentService, writer_fake: FakePaperless
+) -> None:
+    plan = await plan_of(writer, {"id": 26, "created": "2026-01-01"})
+
+    def vanish(doc_id: int, reads: int) -> None:
+        # Read 1 was the proposal and read 2 the check; the next is before the write.
+        if doc_id == 26 and reads == 2:
+            writer_fake.documents.remove(writer_fake.document(26))
+
+    writer_fake.after_detail_read = vanish
+    with pytest.raises(WriteRefused) as caught:
+        await writer.apply_changes(plan)
+    assert caught.value.rule == "DACC-WR-005"
+    assert "Entry 1 (document 26)" in str(caught.value)
+    assert writer_fake.writes == []
+
+
+# @spec DACC-WR-041
+async def test_a_failed_read_of_the_first_document_before_its_write_is_the_plain_error(
+    writer: DocumentService, writer_fake: FakePaperless
+) -> None:
+    plan = await plan_of(writer, {"id": 26, "created": "2026-01-01"})
+    writer_fake.fail_detail_reads = (500, writer_fake._detail_reads[26] + 2)
+    with pytest.raises(PaperlessStatusError):
+        await writer.apply_changes(plan)
+    assert writer_fake.writes == []
+
+
+# @spec DACC-WR-025, DACC-WR-035, DACC-AUD-002
+async def test_a_rejected_patch_error_carries_no_value(
+    writer: DocumentService, writer_fake: FakePaperless
+) -> None:
+    plan = await plan_of(writer, {"id": 26, "fields": {"Provider": SENTINEL}})
+    writer_fake.fail_writes["patch"] = 400
+    with pytest.raises(PartialWrite) as caught:
+        await writer.apply_changes(plan)
+    assert "HTTP 400" in str(caught.value)
+    assert SENTINEL not in str(caught.value)
+
+
+# @spec DACC-WR-025
+async def test_nothing_is_claimed_applied_when_the_failed_document_cannot_be_read_again(
+    writer: DocumentService, writer_fake: FakePaperless
+) -> None:
+    plan = await plan_of(writer, {"id": 26, "created": "2026-01-01"})
+    # The PATCH lands, the note fails, and the read after it fails too.
+    writer_fake.fail_writes["notes"] = 500
+    writer_fake.fail_detail_reads = (500, writer_fake._detail_reads[26] + 3)
+    with pytest.raises(PartialWrite) as caught:
+        await writer.apply_changes(plan)
+    assert "could not be read again" in str(caught.value)
+    assert caught.value.applied == []
