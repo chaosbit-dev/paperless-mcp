@@ -1498,11 +1498,14 @@ class DocumentService:
             attempt = _Attempt(entry, difference, names, self._correction_note(names))
             attempt.note_held = self._has_note(doc, attempt.note)
             try:
-                # No `fields` parameter: Paperless 3.4.2 builds the PATCH's input serializer
-                # through it too, so `fields=id` would drop `created` and `custom_fields` and
-                # make the write a silent no-op. The answer (the whole document) is discarded.
+                # `fields` lists exactly the keys written. Paperless 3.4.2 builds the PATCH's
+                # input serializer through it as well as the answer, so a key it left out
+                # would be silently not written (`fields=id` made every apply a no-op), and
+                # leaving it off returns the whole document, `content` included. The answer
+                # (only the written fields) is discarded.
+                body = self._patch_body(entry, doc, difference)
                 await self._client.patch(
-                    f"/api/documents/{entry.id}/", self._patch_body(entry, doc, difference)
+                    f"/api/documents/{entry.id}/", body, {"fields": ",".join(body)}
                 )
                 attempt.patched = True
                 if not attempt.note_held:

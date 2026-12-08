@@ -903,7 +903,7 @@ async def test_nothing_is_claimed_applied_when_the_failed_document_cannot_be_rea
 
 
 # @spec DACC-TOOL-014, DACC-WR-014
-async def test_the_patch_sends_no_fields_parameter_so_the_write_lands(
+async def test_the_patch_fields_parameter_lists_exactly_the_written_keys_so_the_write_lands(
     writer: DocumentService, writer_fake: FakePaperless
 ) -> None:
     # Paperless 3.4.2 trims the PATCH's input by `fields` as well as its answer, so
@@ -911,7 +911,8 @@ async def test_the_patch_sends_no_fields_parameter_so_the_write_lands(
     plan = await plan_of(writer, {"id": 26, "created": "2026-01-01", "fields": {"Provider": "P"}})
     await writer.apply_changes(plan)
     (patch,) = patches(writer_fake)
-    assert patch.params == {}
+    assert patch.params == {"fields": "created,custom_fields"}
+    assert patch.params["fields"].split(",") == list(patch.body)
     assert writer_fake.document(26)["created"] == "2026-01-01"
     assert writer_fake.document(26)["custom_fields"] == [{"field": 18, "value": "P"}]
 
@@ -1007,3 +1008,37 @@ async def test_an_empty_document_link_is_not_refused_and_is_re_sent_as_stored(
         {"field": 40, "value": empty},
         {"field": 18, "value": "P"},
     ]
+
+
+# -- operator finish, round 2 ------------------------------------------------------------
+
+
+# @spec DACC-TOOL-014, DACC-WR-014
+async def test_a_fields_only_patch_trims_to_the_one_key_it_writes(
+    writer: DocumentService, writer_fake: FakePaperless
+) -> None:
+    plan = await plan_of(writer, {"id": 26, "fields": {"Provider": "P"}})
+    await writer.apply_changes(plan)
+    (patch,) = patches(writer_fake)
+    assert patch.params == {"fields": "custom_fields"}
+    assert list(patch.body) == ["custom_fields"]
+    assert writer_fake.document(26)["custom_fields"] == [{"field": 18, "value": "P"}]
+
+
+# @spec DACC-WR-024
+async def test_the_patch_answer_carries_the_written_fields_and_never_content(
+    writer_fake: FakePaperless,
+) -> None:
+    client = PaperlessClient(
+        "http://paperless.test", WRITER_TOKEN, transport=writer_fake.transport()
+    )
+    answer = await client.patch(
+        "/api/documents/26/",
+        {"created": "2026-01-01", "custom_fields": [{"field": 18, "value": "P"}]},
+        {"fields": "created,custom_fields"},
+    )
+    assert set(answer) == {"created", "custom_fields"}
+    assert "content" not in answer
+    assert writer_fake.document(26)["created"] == "2026-01-01"
+    assert writer_fake.document(26)["custom_fields"] == [{"field": 18, "value": "P"}]
+    await client.aclose()
