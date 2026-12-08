@@ -1484,8 +1484,12 @@ class DocumentService:
             attempt = _Attempt(entry, difference, names, self._correction_note(names))
             attempt.note_held = self._has_note(doc, attempt.note)
             try:
+                # The answer is the whole document, `content` included, unless trimmed: ask
+                # for the id alone. The answer is discarded either way.
                 await self._client.patch(
-                    f"/api/documents/{entry.id}/", self._patch_body(entry, doc, difference)
+                    f"/api/documents/{entry.id}/",
+                    self._patch_body(entry, doc, difference),
+                    {"fields": "id"},
                 )
                 attempt.patched = True
                 if not attempt.note_held:

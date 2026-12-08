@@ -894,3 +894,28 @@ async def test_nothing_is_claimed_applied_when_the_failed_document_cannot_be_rea
         await writer.apply_changes(plan)
     assert "could not be read again" in str(caught.value)
     assert caught.value.applied == []
+
+
+# -- review round 2 ----------------------------------------------------------------------
+
+
+# @spec DACC-WR-014
+async def test_the_patch_asks_for_the_id_alone_so_content_is_not_requested(
+    writer: DocumentService, writer_fake: FakePaperless
+) -> None:
+    await writer.apply_changes(await plan_of(writer, {"id": 26, "created": "2026-01-01"}))
+    (patch,) = patches(writer_fake)
+    assert patch.params == {"fields": "id"}
+
+
+# @spec DACC-WR-025, DACC-WR-035, DACC-AUD-002
+async def test_an_error_body_that_echoes_the_value_never_reaches_the_message_or_the_audit(
+    writer: DocumentService, writer_fake: FakePaperless
+) -> None:
+    plan = await plan_of(writer, {"id": 26, "fields": {"Provider": SENTINEL}})
+    writer_fake.fail_writes["patch"] = 400
+    writer_fake.error_body = {"custom_fields": [f"Invalid value {SENTINEL}"]}
+    with pytest.raises(PartialWrite) as caught:
+        await writer.apply_changes(plan)
+    assert SENTINEL not in str(caught.value)
+    assert SENTINEL not in repr(caught.value.applied)

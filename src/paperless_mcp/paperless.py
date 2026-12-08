@@ -62,13 +62,23 @@ class PaperlessClient:
         return await self._send("POST", path, body)
 
     # @spec DACC-ERR-001
-    async def patch(self, path: str, body: Mapping[str, Any]) -> Any:
+    async def patch(
+        self, path: str, body: Mapping[str, Any], params: Mapping[str, str] | None = None
+    ) -> Any:
         """PATCH a JSON body to `path` under `/api/` and return the decoded JSON, if any."""
-        return await self._send("PATCH", path, body)
+        return await self._send("PATCH", path, body, params)
 
-    async def _send(self, method: str, path: str, body: Mapping[str, Any]) -> Any:
+    async def _send(
+        self,
+        method: str,
+        path: str,
+        body: Mapping[str, Any],
+        params: Mapping[str, str] | None = None,
+    ) -> Any:
         try:
-            response = await self._http.request(method, path, json=dict(body))
+            response = await self._http.request(
+                method, path, json=dict(body), params=dict(params or {})
+            )
         except httpx2.TimeoutException:
             # The request may still have been applied.
             raise PaperlessTimeout("Paperless did not answer in time.") from None

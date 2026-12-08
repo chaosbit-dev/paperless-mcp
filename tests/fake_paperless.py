@@ -158,6 +158,8 @@ class FakePaperless:
         # Answer every single-correspondent read with this status.
         self.fail_correspondent_reads: int | None = None
         self._detail_reads: dict[int, int] = {}
+        # The body of a failed write; a test sets one that echoes what was submitted.
+        self.error_body: Any = {"detail": "error"}
         self._stamps = 0
 
     def _stamp(self) -> str:
@@ -407,23 +409,28 @@ class FakePaperless:
             return httpx2.Response(403, text="Insufficient permissions")
         doc = self.document(doc_id)
         kind = f"patch:{doc_id}" if f"patch:{doc_id}" in self.fail_writes else "patch"
-        return self._apply(kind, request, lambda: self._change(doc, body))
+        params = dict(request.url.params)
+        self._check_params(params, {"fields"})
+        return self._apply(kind, request, lambda: self._change(doc, body, params))
 
-    def _change(self, doc: dict[str, Any], body: dict[str, Any]) -> httpx2.Response:
+    def _change(
+        self, doc: dict[str, Any], body: dict[str, Any], params: dict[str, str]
+    ) -> httpx2.Response:
         if "created" in body:
             doc["created"] = body["created"]
         if "custom_fields" in body:
             # Whole-list replacement: a field left out is removed.
             doc["custom_fields"] = [dict(e) for e in body["custom_fields"]]
         doc["modified"] = self._stamp()
-        return httpx2.Response(200, json=dict(doc))
+        # Whole document, content included, unless `fields` trims it.
+        return httpx2.Response(200, json=self._project(doc, params))
 
     def _apply(
         self, kind: str, request: httpx2.Request, apply: Callable[[], httpx2.Response]
     ) -> httpx2.Response:
         failure = self.fail_writes.get(kind)
         if isinstance(failure, int):
-            return httpx2.Response(failure, json={"detail": "error"})
+            return httpx2.Response(failure, json=self.error_body)
         response = apply()
         if failure == "applied-timeout":
             raise httpx2.ReadTimeout("timed out", request=request)
