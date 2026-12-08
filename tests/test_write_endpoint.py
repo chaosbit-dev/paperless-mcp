@@ -41,7 +41,13 @@ READ_TOOLS = {
     "summarize_field",
     "run_saved_view",
 }
-WRITE_TOOLS = {"file_document", "add_correspondent", "add_note"}
+WRITE_TOOLS = {
+    "file_document",
+    "add_correspondent",
+    "add_note",
+    "propose_changes",
+    "apply_changes",
+}
 INITIALIZE = {
     "jsonrpc": "2.0",
     "id": 1,
@@ -296,7 +302,7 @@ async def test_a_missing_sealed_type_refuses_to_start(
 # -- tools -------------------------------------------------------------------------------
 
 
-# @spec DACC-TOOL-012
+# @spec DACC-TOOL-012, DACC-TOOL-013, DACC-TOOL-014
 async def test_the_write_endpoint_registers_the_read_and_write_tools(
     writer_settings: Settings, fake: FakePaperless, access_keys: AccessKeys
 ) -> None:
@@ -321,6 +327,8 @@ async def test_no_write_tool_takes_a_tag(
     }
     assert set(schemas["add_correspondent"]["properties"]) == {"name"}
     assert set(schemas["add_note"]["properties"]) == {"id", "text"}
+    assert set(schemas["propose_changes"]["properties"]) == {"changes"}
+    assert set(schemas["apply_changes"]["properties"]) == {"plan"}
 
 
 # -- audit -------------------------------------------------------------------------------

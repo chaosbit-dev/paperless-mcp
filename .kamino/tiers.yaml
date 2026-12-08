@@ -16,7 +16,7 @@ patterns:
   - {pattern: "src/paperless_mcp/access.py", tier: 2}
   # PRIVATE_TAG, ALLOWED per mode, and the permission-drift check that stops the server.
   - {pattern: "src/paperless_mcp/permissions.py", tier: 2}
-  # Private and untyped documents come back metadata-only with values_withheld; write refusals narrow the write identity to inbox filing.
+  # Private and untyped documents come back metadata-only with values_withheld; write refusals narrow the write identity to inbox filing and previewed corrections of created dates and custom-field values.
   - {pattern: "src/paperless_mcp/service.py", tier: 2}
   # Identity map, token env names, excluded_document_types/sealed_document_types defaults.
   - {pattern: "src/paperless_mcp/config.py", tier: 2}

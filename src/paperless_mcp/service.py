@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import re
 import time
 import unicodedata
 from dataclasses import dataclass
-from datetime import date
+from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any
 
@@ -51,6 +52,8 @@ LOOKUP_TTL = 60.0
 
 MAX_LIMIT = 100
 MAX_STRING = 500
+# The most documents one propose_changes or apply_changes call names.
+MAX_PLAN = 100
 # A note reads back whole: no longer than the length any returned string is cut to.
 MAX_NOTE = MAX_STRING
 MAX_CORRESPONDENT_NAME = 128
@@ -78,6 +81,10 @@ def _correspondent_name(taxonomy: Taxonomy, correspondent_id: Any) -> str | None
 # Never `content`: document text stays in Paperless.
 LIST_FIELDS = "id,title,document_type,correspondent,tags,created,custom_fields"
 DETAIL_FIELDS = f"{LIST_FIELDS},notes"
+# Only the correction tools read `modified`; `_render` never returns it.
+CHANGE_FIELDS = f"{DETAIL_FIELDS},modified"
+ENTRY_KEYS = frozenset({"id", "created", "fields"})
+PLAN_KEYS = ENTRY_KEYS | {"expected_modified"}
 
 NUMERIC_TYPES = frozenset({"monetary", "integer", "float"})
 FILTER_OPS = {
@@ -266,6 +273,63 @@ def _is_empty(value: Any) -> bool:
     return value is None or value == ""
 
 
+@dataclass(frozen=True)
+class _Entry:
+    """One entry of a propose_changes call or an apply_changes plan, its names resolved."""
+
+    position: int
+    id: int
+    expected_modified: str | None
+    created: str | None
+    # Each intended value is in the form the server returns for the field's type.
+    fields: tuple[tuple[CustomField, Any], ...]
+
+    def plan(self, modified: str) -> dict[str, Any]:
+        out: dict[str, Any] = {"id": self.id, "expected_modified": modified}
+        if self.created is not None:
+            out["created"] = self.created
+        if self.fields:
+            out["fields"] = {f.name: value for f, value in self.fields}
+        return out
+
+
+@dataclass(frozen=True)
+class _Difference:
+    # (stored, intended); a field's (field, stored, intended) where the two differ.
+    created: tuple[str | None, str] | None
+    fields: tuple[tuple[CustomField, Any, Any], ...]
+
+    def names(self) -> list[str]:
+        """The fields that differ, `created` first, then in the order the entry gave them."""
+        return (["created"] if self.created else []) + [f.name for f, _, _ in self.fields]
+
+    def names_set(self) -> set[str]:
+        return set(self.names())
+
+    def render(self, entry: _Entry) -> dict[str, Any]:
+        out: dict[str, Any] = {"id": entry.id}
+        if self.created:
+            out["created"] = {"stored": self.created[0], "intended": self.created[1]}
+        if self.fields:
+            out["fields"] = {
+                f.name: {"stored": stored, "intended": intended}
+                for f, stored, intended in self.fields
+            }
+        return out
+
+
+@dataclass
+class _Attempt:
+    """The writes tried for one document, for the error if one of them fails."""
+
+    entry: _Entry
+    difference: _Difference
+    names: list[str]
+    note: str
+    note_held: bool = False
+    patched: bool = False
+
+
 class DocumentService:
     def __init__(
         self,
@@ -275,8 +339,10 @@ class DocumentService:
         excluded_document_types: Sequence[str],
         sealed_document_types: Sequence[str] = (),
         clock: Callable[[], float] = time.monotonic,
+        today: Callable[[], date] = lambda: datetime.now(UTC).date(),
     ) -> None:
         self._client = client
+        self._today = today
         self._ui = ui_base_url.rstrip("/")
         self._excluded = list(excluded_document_types)
         self._sealed = list(sealed_document_types)
@@ -974,23 +1040,23 @@ class DocumentService:
     def _check_document(doc: Mapping[str, Any], document_id: int, taxonomy: Taxonomy) -> None:
         if doc.get("document_type") in taxonomy.excluded_types:
             raise _not_found(document_id)
-        tags = set(doc.get("tags") or [])
-        # A tag this identity cannot see could be a `private` it cannot recognise.
-        if taxonomy.private_tags & tags or tags - set(taxonomy.tags):
+        if _private(doc, taxonomy):
             raise WriteRefused(
                 "DACC-WR-004", f"Document {document_id} is private; it cannot be written to."
             )
-        if not taxonomy.inbox_tags & tags:
+        if not taxonomy.inbox_tags & set(doc.get("tags") or []):
             raise WriteRefused(
                 "DACC-WR-001",
                 f"Document {document_id} is not in the inbox; only inbox documents are filed "
                 "or noted.",
             )
 
-    async def _read_for_write(self, document_id: int) -> dict[str, Any]:
+    async def _read_for_write(
+        self, document_id: int, fields: str = DETAIL_FIELDS
+    ) -> dict[str, Any]:
         try:
             return await self._client.get(
-                f"/api/documents/{int(document_id)}/", {"fields": DETAIL_FIELDS}
+                f"/api/documents/{int(document_id)}/", {"fields": fields}
             )
         except PaperlessStatusError as error:
             if error.status == 404:
@@ -1209,6 +1275,270 @@ class DocumentService:
         await self._client.post(f"/api/documents/{int(document_id)}/notes/", {"note": text})
         return {"note_added": True}
 
+    # -- propose_changes, apply_changes -------------------------------------------------
+
+    # @spec DACC-WR-027, DACC-WR-030, DACC-WR-034, DACC-WR-038
+    @staticmethod
+    def _structure(raw: Any, *, plan: bool) -> list[tuple[int, dict[str, Any]]]:
+        """The call's entries, numbered from 1, once their shape is right. Reads nothing."""
+        if not isinstance(raw, list) or not raw:
+            raise InvalidArgument("Give at least one entry.")
+        if len(raw) > MAX_PLAN:
+            raise InvalidArgument(f"A call names at most {MAX_PLAN} documents.")
+        allowed = PLAN_KEYS if plan else ENTRY_KEYS
+        seen: set[int] = set()
+        entries = []
+        for position, item in enumerate(raw, 1):
+            if not isinstance(item, dict):
+                raise _entry_error(position, "is not an object.")
+            if set(item) - allowed:
+                raise _entry_error(
+                    position, f"carries a key other than {', '.join(sorted(allowed))}."
+                )
+            ident = item.get("id")
+            if not isinstance(ident, int) or isinstance(ident, bool) or ident < 1:
+                raise _entry_error(position, "needs a document id.")
+            if ident in seen:
+                raise _entry_error(position, "names a document an earlier entry names.")
+            seen.add(ident)
+            if plan and (
+                not isinstance(item.get("expected_modified"), str) or not item["expected_modified"]
+            ):
+                raise _entry_error(position, "lacks the expected_modified of its document.")
+            created, fields = item.get("created"), item.get("fields")
+            if created is None and fields is None:
+                raise _entry_error(position, "gives neither a created date nor field values.")
+            if created is not None and not _is_date(created):
+                raise _entry_error(position, "gives a created that is not a YYYY-MM-DD date.")
+            if fields is not None:
+                if not isinstance(fields, dict) or not fields:
+                    raise _entry_error(position, "gives fields that are not a non-empty object.")
+                for name in fields:
+                    if not isinstance(name, str):
+                        raise _entry_error(position, "names a custom field that is not text.")
+                    if name.strip().casefold() in BOOKKEEPING_FIELDS:
+                        raise _entry_error(position, "names a field this server never changes.")
+            entries.append((position, item))
+        return entries
+
+    # @spec DACC-WR-034, DACC-WR-038, DACC-VAL-001, DACC-VAL-002
+    async def _intend(
+        self, structured: Sequence[tuple[int, dict[str, Any]]], taxonomy: Taxonomy
+    ) -> tuple[Taxonomy, list[_Entry]]:
+        """Resolve each entry's field names and check its values; still no document read."""
+        entries = []
+        for position, item in structured:
+            intended: list[tuple[CustomField, Any]] = []
+            for name, value in (item.get("fields") or {}).items():
+                taxonomy, field = await self._resolving(taxonomy, lambda t: t.field(name))  # noqa: B023
+                if field.name.casefold() in BOOKKEEPING_FIELDS:
+                    raise _entry_error(position, "names a field this server never changes.")
+                if any(field.id == f.id for f, _ in intended):
+                    raise _entry_error(position, f"names {field.name} twice.")
+                intended.append((field, _check_value(position, field, value)))
+            entries.append(
+                _Entry(
+                    position=position,
+                    id=item["id"],
+                    expected_modified=item.get("expected_modified"),
+                    created=item.get("created"),
+                    fields=tuple(intended),
+                )
+            )
+        return taxonomy, entries
+
+    # @spec DACC-WR-028, DACC-WR-029, DACC-WR-033, DACC-WR-035, DACC-WR-036, DACC-WR-041
+    async def _checked(
+        self, entry: _Entry, taxonomy: Taxonomy, *, expected_modified: bool
+    ) -> dict[str, Any]:
+        """Read the document an entry names and apply the tests in DACC-WR-036's order.
+
+        Nothing is compared with a stored value here, and no inbox test applies.
+        """
+
+        def refuse(rule: str, reason: str) -> WriteRefused:
+            return WriteRefused(
+                rule,
+                f"Entry {entry.position} (document {entry.id}) was refused under {rule}: {reason}",
+            )
+
+        try:
+            doc = await self._read_for_write(entry.id, CHANGE_FIELDS)
+        except DocumentNotFound:
+            raise refuse("DACC-WR-005", "no document with that id exists.") from None
+        if doc.get("document_type") in taxonomy.excluded_types:
+            # The same words as for an id that does not exist.
+            raise refuse("DACC-WR-005", "no document with that id exists.")
+        if _private(doc, taxonomy):
+            raise refuse("DACC-WR-004", "the document is private.")
+        kind = doc.get("document_type")
+        if kind is None:
+            raise refuse("DACC-WR-033", "the document has no document type.")
+        if kind in taxonomy.sealed_types:
+            raise refuse("DACC-WR-033", "the document has a sealed type.")
+        if expected_modified and doc.get("modified") != entry.expected_modified:
+            raise refuse("DACC-WR-023", "the document changed since the preview.")
+        return doc
+
+    # @spec DACC-WR-022, DACC-WR-039
+    def _difference(self, entry: _Entry, doc: Mapping[str, Any]) -> _Difference:
+        """What the entry would change in the document as it was read."""
+        stored_created = str(doc["created"])[:10] if doc.get("created") else None
+        created = None
+        if entry.created is not None and entry.created != stored_created:
+            created = (stored_created, entry.created)
+        held = {e.get("field"): e.get("value") for e in doc.get("custom_fields") or []}
+        fields = []
+        for field, intended in entry.fields:
+            stored = None
+            if field.id in held and not _is_empty(held[field.id]):
+                stored = self._value(field, held[field.id])
+            if stored != intended:
+                fields.append((field, stored, intended))
+        return _Difference(created, tuple(fields))
+
+    # @spec DACC-TOOL-013, DACC-WR-031
+    async def propose_changes(self, changes: Any) -> dict[str, Any]:
+        structured = self._structure(changes, plan=False)
+        taxonomy = await self._taxonomy()
+        taxonomy, entries = await self._intend(structured, taxonomy)
+        plan: list[dict[str, Any]] = []
+        diff: list[dict[str, Any]] = []
+        for entry in entries:
+            doc = await self._checked(entry, taxonomy, expected_modified=False)
+            modified = doc.get("modified")
+            if not isinstance(modified, str) or not modified:
+                raise PaperlessError("Paperless did not return a modified time for a document.")
+            plan.append(entry.plan(modified))
+            difference = self._difference(entry, doc)
+            if difference.created or difference.fields:
+                diff.append(difference.render(entry))
+        return {"plan": plan, "diff": diff}
+
+    @staticmethod
+    def _patch_body(
+        entry: _Entry, doc: Mapping[str, Any], difference: _Difference
+    ) -> dict[str, Any]:
+        """The one PATCH for a document: only `created` and `custom_fields`.
+
+        Paperless replaces the whole custom-field list, so every value the document holds
+        is sent again exactly as stored, and a field it lacks is added with its value.
+        """
+        body: dict[str, Any] = {}
+        if difference.created:
+            body["created"] = entry.created
+        if difference.fields:
+            new = {f.id: _stored_form(f, intended) for f, _, intended in difference.fields}
+            sent = []
+            for held in doc.get("custom_fields") or []:
+                field_id = held.get("field")
+                sent.append({"field": field_id, "value": new.pop(field_id, held.get("value"))})
+            sent.extend({"field": field_id, "value": value} for field_id, value in new.items())
+            body["custom_fields"] = sent
+        return body
+
+    def _correction_note(self, names: Sequence[str]) -> str:
+        head = f"Corrected by {WRITER_USERNAME} on {self._today().isoformat()} (UTC): "
+        for shown in range(len(names), -1, -1):
+            text = head + ", ".join(names[:shown])
+            if shown < len(names):
+                text += f"{' ' if shown else ''}and {len(names) - shown} more"
+            if len(text) <= MAX_NOTE:
+                return text
+        return head  # unreachable: the head alone is short
+
+    # @spec DACC-TOOL-014, DACC-WR-022, DACC-WR-023, DACC-WR-024, DACC-WR-025, DACC-WR-026
+    # @spec DACC-WR-032, DACC-WR-037, DACC-WR-040, DACC-WR-014
+    async def apply_changes(self, plan: Any) -> dict[str, Any]:
+        structured = self._structure(plan, plan=True)
+        taxonomy = await self._taxonomy()
+        taxonomy, entries = await self._intend(structured, taxonomy)
+        # Every document is read and checked before any is written.
+        for entry in entries:
+            await self._checked(entry, taxonomy, expected_modified=True)
+        results: list[dict[str, Any]] = []
+        for index, entry in enumerate(entries):
+            try:
+                doc = await self._read_for_write(entry.id, CHANGE_FIELDS)
+            except (PaperlessError, DocumentNotFound) as error:
+                raise await self._stopped_apply(
+                    entries, results, index, f"reading it failed: {error}"
+                ) from None
+            if doc.get("modified") != entry.expected_modified:
+                raise await self._stopped_apply(
+                    entries, results, index, "it changed after the check."
+                )
+            difference = self._difference(entry, doc)
+            names = difference.names()
+            if not names:
+                results.append({"id": entry.id, "fields_changed": [], "note_added": False})
+                continue
+            attempt = _Attempt(entry, difference, names, self._correction_note(names))
+            attempt.note_held = self._has_note(doc, attempt.note)
+            try:
+                await self._client.patch(
+                    f"/api/documents/{entry.id}/", self._patch_body(entry, doc, difference)
+                )
+                attempt.patched = True
+                if not attempt.note_held:
+                    await self._client.post(
+                        f"/api/documents/{entry.id}/notes/", {"note": attempt.note}
+                    )
+            except PaperlessError as error:
+                raise await self._stopped_apply(
+                    entries, results, index, f"{error}", attempt
+                ) from None
+            results.append(
+                {"id": entry.id, "fields_changed": names, "note_added": not attempt.note_held}
+            )
+        return {"documents": results}
+
+    async def _stopped_apply(
+        self,
+        entries: Sequence[_Entry],
+        results: Sequence[Mapping[str, Any]],
+        index: int,
+        why: str,
+        attempt: _Attempt | None = None,
+    ) -> PartialWrite:
+        """The error for a stop: which documents changed, and the failed one as it now is.
+
+        Fields are named, never valued.
+        """
+        entry = entries[index]
+        done = [r for r in results if r["fields_changed"]]
+        changed = [r["id"] for r in done]
+        untouched = [e.id for e in entries if e.id not in changed and e.id != entry.id]
+        applied: list[dict[str, object]] = [
+            {"document_id": r["id"], "fields": r["fields_changed"], "note": r["note_added"]}
+            for r in done
+        ]
+        state = "none of its fields or its note were applied by this call."
+        if attempt is not None:
+            fields: list[str] = []
+            note = False
+            try:
+                now = await self._read_for_write(entry.id, CHANGE_FIELDS)
+            except (PaperlessError, DocumentNotFound):
+                state = "it could not be read again; check it in Paperless."
+                fields = attempt.names if attempt.patched else []
+            else:
+                left = set(attempt.names) & self._difference(entry, now).names_set()
+                fields = [n for n in attempt.names if n not in left]
+                note = not attempt.note_held and self._has_note(now, attempt.note)
+                state = (
+                    f"fields applied: {', '.join(fields) or 'none'}; "
+                    f"note: {'added' if note else 'not added'}."
+                )
+            if fields or note:
+                applied.append({"document_id": entry.id, "fields": fields, "note": note})
+        return PartialWrite(
+            f"Entry {entry.position} (document {entry.id}) stopped the call: {why} "
+            f"Changed: {_ids_text(changed)}. Not changed: {_ids_text(untouched)}. "
+            f"Document {entry.id}: {state}",
+            applied,
+        )
+
     # @spec DACC-WR-015, DACC-WR-016, DACC-WR-020
     async def add_correspondent(self, name: str) -> dict[str, Any]:
         name = name.strip()
@@ -1297,6 +1627,94 @@ class _Figures:
             "documents_empty": self.empty,
             "needs_review": self.review,
         }
+
+
+def _ids_text(ids: Sequence[int]) -> str:
+    return ", ".join(str(i) for i in ids) or "none"
+
+
+def _entry_error(position: int, message: str) -> InvalidArgument:
+    return InvalidArgument(f"Entry {position} {message}")
+
+
+def _is_date(value: Any) -> bool:
+    try:
+        return (
+            isinstance(value, str)
+            and bool(_DATE.fullmatch(value))
+            and bool(date.fromisoformat(value))
+        )
+    except ValueError:
+        return False
+
+
+# @spec DACC-WR-038, DACC-VAL-001, DACC-VAL-002
+def _check_value(position: int, field: CustomField, value: Any) -> Any:
+    """An intended value, in the form the server returns for the field's type.
+
+    Errors name the entry and the field, never the value.
+    """
+
+    def bad(why: str) -> InvalidArgument:
+        return _entry_error(position, f"gives a value for {field.name} that {why}")
+
+    kind = field.data_type
+    if value is None:
+        raise bad("is null; a value is never cleared.")
+    if isinstance(value, str) and len(value) > MAX_STRING:
+        raise bad(f"is longer than {MAX_STRING} characters.")
+    fits: bool
+    if kind in ("string", "longtext", "url"):
+        fits = isinstance(value, str)
+    elif kind == "integer":
+        fits = isinstance(value, int) and not isinstance(value, bool)
+    elif kind == "float":
+        fits = isinstance(value, (int, float)) and not isinstance(value, bool)
+        fits = fits and math.isfinite(value)
+    elif kind == "boolean":
+        fits = isinstance(value, bool)
+    elif kind == "date":
+        fits = _is_date(value)
+    elif kind == "monetary":
+        fits = (
+            isinstance(value, dict)
+            and set(value) == {"amount", "currency"}
+            and isinstance(value["amount"], str)
+            and bool(re.fullmatch(r"-?\d+\.\d{2}", value["amount"]))
+            and (
+                value["currency"] is None
+                or (
+                    isinstance(value["currency"], str)
+                    and bool(re.fullmatch(r"[A-Z]{3}", value["currency"]))
+                )
+            )
+        )
+    elif kind == "select":
+        fits = isinstance(value, str) and value in field.options.values()
+    elif kind == "documentlink":
+        fits = isinstance(value, list) and all(
+            isinstance(i, int) and not isinstance(i, bool) for i in value
+        )
+    else:
+        raise bad("is for a data type this server does not write.")
+    if not fits:
+        raise bad(f"does not fit its {kind} data type or the form this server returns for it.")
+    return value
+
+
+def _stored_form(field: CustomField, value: Any) -> Any:
+    """The value as Paperless stores it, from the form the server returns."""
+    if field.data_type == "monetary":
+        return f"{value['currency'] or ''}{value['amount']}"
+    if field.data_type == "select":
+        return next(ident for ident, label in field.options.items() if label == value)
+    return value
+
+
+def _private(doc: Mapping[str, Any], taxonomy: Taxonomy) -> bool:
+    tags = set(doc.get("tags") or [])
+    # A tag this identity cannot see could be a `private` it cannot recognise.
+    return bool(taxonomy.private_tags & tags or tags - set(taxonomy.tags))
 
 
 def _not_found(document_id: int) -> DocumentNotFound:

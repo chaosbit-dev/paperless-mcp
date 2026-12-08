@@ -127,6 +127,8 @@ class FakePaperless:
             20: ("Page Count", "integer"),
             21: ("Claim Number", "string"),
         }
+        # A custom field's `extra_data`, e.g. the options of a select field.
+        self.field_extra: dict[int, dict[str, Any]] = {}
         self.saved_views: list[dict[str, Any]] = []
         self.documents: list[dict[str, Any]] = []
         self.requests: list[Request] = []
@@ -299,7 +301,13 @@ class FakePaperless:
             ],
             "/api/correspondents/": [self._correspondent(i) for i in self.correspondents],
             "/api/custom_fields/": [
-                {"id": i, "name": n, "data_type": t, "extra_data": {}, "document_count": 0}
+                {
+                    "id": i,
+                    "name": n,
+                    "data_type": t,
+                    "extra_data": self.field_extra.get(i, {}),
+                    "document_count": 0,
+                }
                 for i, (n, t) in self.custom_fields.items()
             ],
             "/api/saved_views/": self.saved_views,
