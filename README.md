@@ -8,16 +8,26 @@
 
 An MCP server for [Paperless-ngx](https://docs.paperless-ngx.com/). It lets a Claude session
 find documents and read their extracted custom fields — amounts, dates, providers — without
-returning document text, and, on a separate endpoint, file documents from the inbox.
+returning document text, and, on a separate endpoint, file documents from the inbox and
+correct their `created` dates and custom-field values.
 
 - Each caller acts as their own Paperless user. The server can see only what that user can.
 - Five read tools: `list_schema`, `search_documents`, `get_document`, `summarize_field`,
   `run_saved_view`.
-- Three write tools, offered only at `/mcp/write` to a caller with a `write` identity:
+- Five write-endpoint tools, offered only at `/mcp/write` to a caller with a `write` identity:
   `file_document` (set an inbox document's type and correspondent, leave a note, and swap its
-  `inbox` tag for `claude-filed`), `add_correspondent` and `add_note`. The server refuses
-  any write outside inbox filing: no private or excluded document, no retype of a document
-  already sent for extraction or of a sealed type, and no tag but those two.
+  `inbox` tag for `claude-filed`), `add_correspondent` and `add_note`; and
+  `propose_changes` / `apply_changes`, which correct `created` and custom-field values on up
+  to 100 documents, filed or not. `propose_changes` changes nothing and returns a `plan` (each
+  document's `modified` and the intended values) and a `diff`; `apply_changes` takes the plan
+  back, reads and checks every document first, refuses the call if any document changed since
+  the preview, then writes one document at a time and leaves a note naming the fields changed.
+  The server refuses any write outside that: no private or excluded document, no untyped or
+  sealed-type document for a correction, no correction of a document holding a document
+  link (Related Documents) value (Paperless would re-write the link onto every linked
+  document), no retype of a document already sent for extraction
+  or of a sealed type, no `Extraction` or `Extraction Retries` change, and no tag but
+  `inbox` and `claude-filed`.
 - Documents tagged `private`, and documents with no type, are returned as metadata only.
   Configured document types are left out entirely.
 - Served over streamable HTTP at `/mcp` (and `/mcp/write` while a write identity is

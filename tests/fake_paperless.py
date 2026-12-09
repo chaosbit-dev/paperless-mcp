@@ -14,6 +14,16 @@ a convenient fake would be:
   and their permission checks follow Paperless 3.4.2 (`documents/views.py` BulkEditView and
   the `notes` action, `documents/serialisers.py` BulkEditSerializer and
   OwnedObjectSerializer.create).
+- The document PATCH (`created` and `custom_fields`, under `change_document`) follows 3.4.2
+  (`documents/views.py` DocumentViewSet.get_serializer and update, `documents/serialisers.py`
+  DynamicFieldsModelSerializer and CustomFieldInstanceSerializer, `documents/bulk_edit.py`
+  reflect_doclinks): `custom_fields` replaces the document's whole list, so a value left out
+  of it is gone; a `fields` query parameter trims the *input* as well as the answer, so a
+  field it leaves out is silently not written while `modified` still moves; a string value
+  over 128 characters or an integer outside int32 is a 400; and a document link value sent
+  moves the `modified` of every linked document (the fake does not write the back-link).
+  `modified` moves only on that PATCH and through `touch`: whether a note or a bulk edit
+  moves it in Paperless is unverified, so the fake does not model it.
 """
 
 from __future__ import annotations
@@ -65,6 +75,7 @@ BULK_EDIT_METHODS = {
     "modify_tags": {"add_tags", "remove_tags"},
 }
 NOTE_KEYS = {"note"}
+PATCH_KEYS = {"created", "custom_fields"}
 CORRESPONDENT_KEYS = {"name", "owner", "matching_algorithm", "match", "is_insensitive"}
 MATCH_NONE = 0
 MATCH_AUTO = 6
@@ -121,6 +132,8 @@ class FakePaperless:
             20: ("Page Count", "integer"),
             21: ("Claim Number", "string"),
         }
+        # A custom field's `extra_data`, e.g. the options of a select field.
+        self.field_extra: dict[int, dict[str, Any]] = {}
         self.saved_views: list[dict[str, Any]] = []
         self.documents: list[dict[str, Any]] = []
         self.requests: list[Request] = []
@@ -135,7 +148,8 @@ class FakePaperless:
         self.fail_documents_from_page: int | None = None
         # Correspondent attributes beyond the name: owner and matching.
         self.correspondent_attrs: dict[int, dict[str, Any]] = {}
-        # Fail one kind of write: a bulk-edit method name, "notes" or "correspondents".
+        # Fail one kind of write: a bulk-edit method name, "notes", "correspondents", "patch" or
+        # "patch:<document id>".
         # An HTTP status fails it unapplied; "applied-timeout" applies it, then times out.
         self.fail_writes: dict[str, int | str] = {}
         # Paperless ignoring the owner given on create (it defaults to the caller).
@@ -148,6 +162,18 @@ class FakePaperless:
         # Answer every single-correspondent read with this status.
         self.fail_correspondent_reads: int | None = None
         self._detail_reads: dict[int, int] = {}
+        # The body of a failed write; a test sets one that echoes what was submitted.
+        self.error_body: Any = {"detail": "error"}
+        self._stamps = 0
+
+    def _stamp(self) -> str:
+        """A `modified` timestamp later than every one handed out before."""
+        self._stamps += 1
+        return f"2026-12-01T00:00:00.{self._stamps:06d}Z"
+
+    def touch(self, doc_id: int) -> None:
+        """Change a document's `modified`, as any change to it does."""
+        self.document(doc_id)["modified"] = self._stamp()
 
     # -- building data -----------------------------------------------------------------
 
@@ -168,6 +194,7 @@ class FakePaperless:
             {
                 "id": doc_id,
                 "title": title,
+                "modified": self._stamp(),
                 "content": f"{CONTENT_SENTINEL} {content}",
                 "document_type": document_type,
                 "correspondent": correspondent,
@@ -256,8 +283,8 @@ class FakePaperless:
             return httpx2.Response(401, json={"detail": "Invalid token."})
 
         path = request.url.path
-        if request.method == "POST":
-            return self._write(path, record.body, user, request)
+        if request.method in ("POST", "PATCH"):
+            return self._write(request.method, path, record.body, user, request)
         assert request.method == "GET", f"fake Paperless has no {request.method} route {path}"
         if path == "/api/ui_settings/" and self.ui_settings_body is not None:
             return httpx2.Response(200, json=self.ui_settings_body)
@@ -281,7 +308,13 @@ class FakePaperless:
             ],
             "/api/correspondents/": [self._correspondent(i) for i in self.correspondents],
             "/api/custom_fields/": [
-                {"id": i, "name": n, "data_type": t, "extra_data": {}, "document_count": 0}
+                {
+                    "id": i,
+                    "name": n,
+                    "data_type": t,
+                    "extra_data": self.field_extra.get(i, {}),
+                    "document_count": 0,
+                }
                 for i, (n, t) in self.custom_fields.items()
             ],
             "/api/saved_views/": self.saved_views,
@@ -324,8 +357,15 @@ class FakePaperless:
 
     # -- writes ------------------------------------------------------------------------
 
-    def _write(self, path: str, body: Any, user: User, request: httpx2.Request) -> httpx2.Response:
+    def _write(
+        self, method: str, path: str, body: Any, user: User, request: httpx2.Request
+    ) -> httpx2.Response:
         assert isinstance(body, dict), "Paperless write bodies are JSON objects"
+        match = re.fullmatch(r"/api/documents/(\d+)/", path)
+        if method == "PATCH":
+            assert match, f"fake Paperless has no PATCH route {path}"
+            return self._patch(int(match[1]), body, user, request)
+        assert method == "POST", f"fake Paperless has no {method} route {path}"
         if path == "/api/documents/bulk_edit/":
             unknown = set(body) - BULK_EDIT_KEYS
             assert not unknown, f"bulk_edit body has unknown keys {unknown}"
@@ -353,12 +393,65 @@ class FakePaperless:
             return self._apply("correspondents", request, lambda: self._create(body, user))
         raise AssertionError(f"fake Paperless has no POST route {path}")
 
+    def _patch(
+        self, doc_id: int, body: dict[str, Any], user: User, request: httpx2.Request
+    ) -> httpx2.Response:
+        unknown = set(body) - PATCH_KEYS
+        assert not unknown, f"document PATCH body has unknown keys {unknown}"
+        assert body, "an empty document PATCH changes nothing"
+        if "created" in body:
+            assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(body["created"])), body["created"]
+        if "custom_fields" in body:
+            entries = body["custom_fields"]
+            assert isinstance(entries, list), "custom_fields is a list of {field, value}"
+            for entry in entries:
+                assert isinstance(entry, dict) and set(entry) == {"field", "value"}, entry
+                assert entry["field"] in self.custom_fields, f"no custom field {entry['field']}"
+            fields = [e["field"] for e in entries]
+            assert len(fields) == len(set(fields)), "a custom field is named twice"
+        if "change_document" not in user.permissions:
+            return httpx2.Response(403, text="Insufficient permissions")
+        doc = self.document(doc_id)
+        kind = f"patch:{doc_id}" if f"patch:{doc_id}" in self.fail_writes else "patch"
+        params = dict(request.url.params)
+        self._check_params(params, {"fields"})
+        if "fields" in params:
+            # DynamicFieldsModelSerializer drops every unlisted field from the input too.
+            wanted = params["fields"].split(",")
+            body = {k: v for k, v in body.items() if k in wanted}
+        for entry in body.get("custom_fields", []):
+            data_type = self.custom_fields[entry["field"]][1]
+            value = entry["value"]
+            if data_type == "string" and isinstance(value, str) and len(value) > 128:
+                return httpx2.Response(400, json={"custom_fields": ["too long"]})
+            if data_type == "integer" and isinstance(value, int) and not -(2**31) <= value < 2**31:
+                return httpx2.Response(400, json={"custom_fields": ["out of range"]})
+        return self._apply(kind, request, lambda: self._change(doc, body, params))
+
+    def _change(
+        self, doc: dict[str, Any], body: dict[str, Any], params: dict[str, str]
+    ) -> httpx2.Response:
+        if "created" in body:
+            doc["created"] = body["created"]
+        if "custom_fields" in body:
+            # Whole-list replacement: a field left out is removed.
+            doc["custom_fields"] = [dict(e) for e in body["custom_fields"]]
+            for entry in body["custom_fields"]:
+                if self.custom_fields[entry["field"]][1] == "documentlink":
+                    # reflect_doclinks: each linked document gets the link back and moves.
+                    for target in entry["value"] or []:
+                        self.touch(target)
+        # auto_now: `modified` moves even when `fields` left nothing to write.
+        doc["modified"] = self._stamp()
+        # Whole document, content included, unless `fields` trims it.
+        return httpx2.Response(200, json=self._project(doc, params))
+
     def _apply(
         self, kind: str, request: httpx2.Request, apply: Callable[[], httpx2.Response]
     ) -> httpx2.Response:
         failure = self.fail_writes.get(kind)
         if isinstance(failure, int):
-            return httpx2.Response(failure, json={"detail": "error"})
+            return httpx2.Response(failure, json=self.error_body)
         response = apply()
         if failure == "applied-timeout":
             raise httpx2.ReadTimeout("timed out", request=request)

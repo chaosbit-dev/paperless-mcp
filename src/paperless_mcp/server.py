@@ -68,7 +68,10 @@ WRITE_INSTRUCTIONS = (
     "file_document sets a document's type and correspondent, may leave a note, and moves it "
     "from the inbox to the claude-filed review queue; add_correspondent creates a "
     "correspondent; add_note leaves a note without filing. Only inbox documents can be "
-    "written to, and a refused write says which rule refused it."
+    "filed or noted. To correct a document's created date or custom-field values, whether "
+    "filed or not, call propose_changes (it changes nothing and returns a plan and a diff), "
+    "then pass the plan to apply_changes, which refuses a document that changed since the "
+    "preview. A refused write says which rule refused it."
 )
 
 # Their INFO and DEBUG lines carry request URLs, tool arguments and error messages.
@@ -81,6 +84,10 @@ READ_ONLY = ToolAnnotations(
 # Filing again is safe: a value already held is left alone and a note is not repeated.
 FILING = ToolAnnotations(
     readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False
+)
+# Applying a plan overwrites values, and a plan applied twice is refused the second time.
+CORRECTING = ToolAnnotations(
+    readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False
 )
 CREATING = ToolAnnotations(
     readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False
@@ -220,7 +227,7 @@ def build_app(
                 )
                 raise
 
-    # @spec DACC-ID-001, DACC-ERR-001, DACC-AUD-006, DACC-AUD-007
+    # @spec DACC-ID-001, DACC-ERR-001, DACC-AUD-006, DACC-AUD-007, DACC-AUD-009, DACC-AUD-010
     async def call(
         ctx: Context,
         tool: str,
@@ -426,6 +433,13 @@ def build_app(
 
     # @spec DACC-TOOL-012, DACC-WR-021
     def add_write_tools(mcp: MCPServer) -> None:
+        def planned(result: dict[str, Any]) -> tuple[list[int], int]:
+            return [entry["id"] for entry in result["plan"]], len(result["plan"])
+
+        def corrected(result: dict[str, Any]) -> tuple[list[int], int]:
+            ids = [d["id"] for d in result["documents"] if d["fields_changed"]]
+            return ids, len(ids)
+
         def changed(result: dict[str, Any]) -> tuple[list[int], int]:
             return [result["document"]["id"]], 1
 
@@ -501,6 +515,62 @@ def build_app(
                     if r["note_added"]
                     else {"changes": []}
                 ),
+            )
+
+        # @spec DACC-TOOL-013, DACC-AUD-010: not a write tool; it changes nothing in Paperless.
+        @mcp.tool(
+            title="Preview corrections to created dates and field values",
+            annotations=READ_ONLY,
+            description=(
+                "Preview a batch of corrections without changing anything. changes is a list of "
+                "at most 100 entries, each {id, created, fields}: created is an intended "
+                "YYYY-MM-DD date; fields maps custom field names (from list_schema) to intended "
+                "values in the form get_document returns them (a monetary value is "
+                '{"amount": "120.50", "currency": "USD"}, a select field its label, a date '
+                "YYYY-MM-DD); give created, fields or both. Works on documents in or out of the "
+                "inbox, but not private, excluded, untyped or sealed-type ones or ones holding "
+                "a document link (Related Documents) value, and never on Extraction or "
+                "Extraction Retries; one refused entry refuses the whole call. "
+                "Returns plan (pass it unchanged to apply_changes) and diff (the stored and "
+                "intended value of each field that would change)."
+            ),
+        )
+        async def propose_changes(ctx: Context, changes: list[dict[str, Any]]) -> dict[str, Any]:
+            return await call(
+                ctx, "propose_changes", lambda s: s.propose_changes(changes), planned
+            )
+
+        # @spec DACC-TOOL-014, DACC-AUD-009
+        @mcp.tool(
+            title="Apply a previewed plan",
+            annotations=CORRECTING,
+            description=(
+                "Apply the plan propose_changes returned, unchanged. Every document is read and "
+                "checked before any is written; a document whose modified time moved since the "
+                "preview refuses the whole call. Documents are then written one at a time in "
+                "plan order, and the call stops at the first failure or document that changed, "
+                "saying which documents were changed. Each changed document gets a note naming "
+                "the fields changed. Returns, per document, the fields changed and whether a "
+                "note was added."
+            ),
+        )
+        async def apply_changes(ctx: Context, plan: list[dict[str, Any]]) -> dict[str, Any]:
+            return await call(
+                ctx,
+                "apply_changes",
+                lambda s: s.apply_changes(plan),
+                corrected,
+                lambda r: {
+                    "changes": [
+                        {
+                            "document_id": d["id"],
+                            "fields": d["fields_changed"],
+                            "note": d["note_added"],
+                        }
+                        for d in r["documents"]
+                        if d["fields_changed"]
+                    ]
+                },
             )
 
     # Passed explicitly: left unset, the SDK only protects a loopback bind.
