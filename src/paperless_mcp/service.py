@@ -20,6 +20,7 @@ from paperless_mcp.errors import (
     MixedCurrency,
     PaperlessError,
     PaperlessStatusError,
+    PaperlessUnconfirmed,
     PartialWrite,
     TooManyDocuments,
     UnknownName,
@@ -35,7 +36,7 @@ from paperless_mcp.permissions import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
 
     from paperless_mcp.paperless import PaperlessClient
 
@@ -65,6 +66,10 @@ MAX_NOTE = MAX_STRING
 MAX_CORRESPONDENT_NAME = 128
 MATCH_NONE = 0
 BULK_EDIT = "/api/documents/bulk_edit/"
+# How long a queued bulk edit gets to show up on the document (DACC-WR-042).
+CONFIRM_SECONDS = 20.0
+CONFIRM_INTERVAL = 0.5
+CONFIRM_FIELDS = "id,document_type,correspondent,tags"
 MAX_SUMMARIZED = 2000
 SUMMARY_PAGE_SIZE = 100
 EMPTY_GROUP = "(empty)"
@@ -345,6 +350,7 @@ class DocumentService:
         excluded_document_types: Sequence[str],
         sealed_document_types: Sequence[str] = (),
         clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         today: Callable[[], date] = lambda: datetime.now(UTC).date(),
     ) -> None:
         self._client = client
@@ -353,6 +359,7 @@ class DocumentService:
         self._excluded = list(excluded_document_types)
         self._sealed = list(sealed_document_types)
         self._clock = clock
+        self._sleep = sleep
         # Per instance, so per identity: what each identity may see differs.
         self._lookups: tuple[float, Mapping[int, str], Mapping[int, CustomField]] | None = None
 
@@ -1116,13 +1123,38 @@ class DocumentService:
             for n in doc.get("notes") or []
         )
 
+    # @spec DACC-WR-042, DACC-WR-043
     async def _bulk_edit(
-        self, document_id: int, method: str, parameters: Mapping[str, Any]
+        self,
+        document_id: int,
+        method: str,
+        parameters: Mapping[str, Any],
+        landed: Callable[[Mapping[str, Any]], bool],
     ) -> None:
+        """Send one filing change, then wait until the document shows it.
+
+        Paperless 3.5.0 and later only queue a bulk edit before answering.
+        """
         # @spec DACC-WR-014: only the filing operation and its own parameters are sent.
         await self._client.post(
             BULK_EDIT, {"documents": [document_id], "method": method, "parameters": parameters}
         )
+        deadline = self._clock() + CONFIRM_SECONDS
+        while True:
+            try:
+                doc = await self._read_for_write(document_id, CONFIRM_FIELDS)
+            except DocumentNotFound:
+                raise PaperlessUnconfirmed(
+                    "the document is no longer there to confirm the change on."
+                ) from None
+            if landed(doc):
+                return
+            if self._clock() >= deadline:
+                raise PaperlessUnconfirmed(
+                    f"Paperless accepted the {method} change but had not made it after "
+                    f"{CONFIRM_SECONDS:.0f} seconds. It may still make it."
+                )
+            await self._sleep(CONFIRM_INTERVAL)
 
     # @spec DACC-WR-001, DACC-WR-002, DACC-WR-003, DACC-WR-006, DACC-WR-007, DACC-WR-008
     # @spec DACC-WR-009, DACC-WR-010, DACC-WR-011, DACC-WR-012, DACC-WR-013, DACC-WR-017
@@ -1192,7 +1224,12 @@ class DocumentService:
         applied: list[dict[str, Any]] = []
         try:
             if retype:
-                await self._bulk_edit(document_id, "set_document_type", {"document_type": type_id})
+                await self._bulk_edit(
+                    document_id,
+                    "set_document_type",
+                    {"document_type": type_id},
+                    lambda d: d.get("document_type") == type_id,
+                )
                 applied.append(
                     {
                         "document_id": document_id,
@@ -1203,7 +1240,10 @@ class DocumentService:
                 )
             if correspondent_id is not None and correspondent_id != old_correspondent:
                 await self._bulk_edit(
-                    document_id, "set_correspondent", {"correspondent": correspondent_id}
+                    document_id,
+                    "set_correspondent",
+                    {"correspondent": correspondent_id},
+                    lambda d: d.get("correspondent") == correspondent_id,
                 )
                 applied.append(
                     {
@@ -1225,6 +1265,10 @@ class DocumentService:
                 document_id,
                 "modify_tags",
                 {"add_tags": [filed], "remove_tags": sorted(taxonomy.inbox_tags)},
+                lambda d: (
+                    filed in (d.get("tags") or [])
+                    and not taxonomy.inbox_tags & set(d.get("tags") or [])
+                ),
             )
             applied.append(
                 {
