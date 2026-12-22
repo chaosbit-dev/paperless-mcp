@@ -152,6 +152,10 @@ class FakePaperless:
         # "patch:<document id>".
         # An HTTP status fails it unapplied; "applied-timeout" applies it, then times out.
         self.fail_writes: dict[str, int | str] = {}
+        # From 3.5.0 a bulk edit is queued and answered before it is made: apply each one
+        # only after this many more detail reads of its document. 0 is 3.4.2.
+        self.bulk_edit_lag = 0
+        self._queued: list[tuple[int, dict[str, Any]]] = []
         # Paperless ignoring the owner given on create (it defaults to the caller).
         self.create_ignores_owner = False
         # Called with (document id, how many times it has been read) after each detail read.
@@ -346,6 +350,7 @@ class FakePaperless:
                         return httpx2.Response(failing[0], json={"detail": "error"})
                     if self.after_detail_read is not None:
                         self.after_detail_read(doc["id"], reads)
+                    self._run_queue(doc["id"])
                     return response
             return httpx2.Response(404, json={"detail": "Not found."})
         raise AssertionError(f"fake Paperless has no route {path}")
@@ -463,6 +468,26 @@ class FakePaperless:
             for tag in [*params["add_tags"], *params["remove_tags"]]:
                 if tag not in self.tags:
                     return httpx2.Response(400, json={"add_tags": ["Some tags don't exist"]})
+        if self.bulk_edit_lag:
+            self._queued.append((self.bulk_edit_lag, body))
+            return httpx2.Response(200, json={"result": "OK", "task_id": "task-1"})
+        self._make_bulk_edit(body)
+        return httpx2.Response(200, json={"result": "OK"})
+
+    def _run_queue(self, doc_id: int) -> None:
+        """One detail read of a document brings each edit queued for it one step closer."""
+        waiting = []
+        for left, body in self._queued:
+            if doc_id not in body["documents"]:
+                waiting.append((left, body))
+            elif left > 1:
+                waiting.append((left - 1, body))
+            else:
+                self._make_bulk_edit(body)
+        self._queued = waiting
+
+    def _make_bulk_edit(self, body: dict[str, Any]) -> None:
+        params = body["parameters"]
         for doc_id in body["documents"]:
             doc = self.document(doc_id)
             if body["method"] == "set_document_type":
@@ -472,7 +497,6 @@ class FakePaperless:
             else:
                 kept = [t for t in doc["tags"] if t not in params["remove_tags"]]
                 doc["tags"] = kept + [t for t in params["add_tags"] if t not in kept]
-        return httpx2.Response(200, json={"result": "OK"})
 
     @staticmethod
     def _add_note(doc: dict[str, Any], body: dict[str, Any], user: User) -> httpx2.Response:

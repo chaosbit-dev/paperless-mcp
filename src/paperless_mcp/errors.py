@@ -68,6 +68,10 @@ class PaperlessStatusError(PaperlessError):
         self.status = status
 
 
+class PaperlessUnconfirmed(PaperlessError):
+    """Paperless accepted a change, but the document did not show it in time."""
+
+
 class WriteRefused(ToolError):
     """A write rule refused the call before anything was sent to Paperless."""
 

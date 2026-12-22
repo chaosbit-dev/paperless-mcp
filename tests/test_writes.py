@@ -394,6 +394,94 @@ async def test_filing_again_after_a_failure_completes_it(
     assert notes_by(writer_fake, 20, "claude-writer") == ["n"]
 
 
+class Waits:
+    """A clock that only moves when the service sleeps."""
+
+    def __init__(self, service: DocumentService) -> None:
+        self.now = 0.0
+        service._clock = lambda: self.now
+        service._sleep = self._sleep
+
+    async def _sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+# @spec DACC-WR-042, DACC-WR-008, DACC-WR-017
+async def test_each_queued_change_is_seen_before_the_next_is_sent(
+    writer: DocumentService, writer_fake: FakePaperless
+) -> None:
+    Waits(writer)
+    writer_fake.bulk_edit_lag = 3
+    result = await writer.file_document(20, document_type="EOB", correspondent="Acme Health")
+    order = [
+        r.body["method"] if r.method == "POST" else "read"
+        for r in writer_fake.requests
+        if r.path in ("/api/documents/bulk_edit/", "/api/documents/20/")
+    ]
+    start = order.index("set_document_type")
+    # The edit is made after its third read, so the fourth is the first to show it.
+    assert order[start:-1] == [
+        "set_document_type",
+        *["read"] * 4,
+        "set_correspondent",
+        *["read"] * 4,
+        "modify_tags",
+        *["read"] * 4,
+    ]
+    assert result["document"]["document_type"] == "EOB"
+    assert result["document"]["tags"] == ["claude-filed"]
+
+
+# @spec DACC-WR-043, DACC-WR-010
+async def test_a_change_that_never_shows_stops_the_call_and_is_not_recorded(
+    writer: DocumentService, writer_fake: FakePaperless
+) -> None:
+    waits = Waits(writer)
+    writer_fake.bulk_edit_lag = 10_000
+    with pytest.raises(PartialWrite) as caught:
+        await writer.file_document(20, document_type="EOB", correspondent="Acme Health", note="n")
+    assert waits.now == 20.0
+    assert methods(writer_fake) == ["set_document_type"]
+    assert notes_by(writer_fake, 20, "claude-writer") == []
+    assert caught.value.applied == []
+    assert "may still be made" in str(caught.value)
+    assert "again is safe" not in str(caught.value)
+    assert writer_fake.document(20)["tags"] == [INBOX]
+
+
+# @spec DACC-WR-042
+async def test_one_failed_confirming_read_does_not_stop_the_call(
+    writer: DocumentService, writer_fake: FakePaperless
+) -> None:
+    Waits(writer)
+
+    def recover(doc_id: int, reads: int) -> None:
+        # Read 2, the first after the correspondent change, fails; read 3 works.
+        writer_fake.fail_detail_reads = (500, 2) if reads == 1 else None
+
+    writer_fake.after_detail_read = recover
+    sleep = writer._sleep
+
+    async def clear(seconds: float) -> None:
+        writer_fake.fail_detail_reads = None
+        await sleep(seconds)
+
+    writer._sleep = clear
+    result = await writer.file_document(21, correspondent="Acme Health")
+    assert result["document"]["tags"] == ["claude-filed"]
+
+
+# @spec DACC-WR-043
+async def test_a_document_deleted_while_waiting_is_a_part_way_failure(
+    writer: DocumentService, writer_fake: FakePaperless
+) -> None:
+    Waits(writer)
+    writer_fake.fail_detail_reads = (404, 2)
+    with pytest.raises(PartialWrite) as caught:
+        await writer.file_document(21, correspondent="Acme Health")
+    assert caught.value.applied == []
+
+
 # -- correspondents ----------------------------------------------------------------------
 
 
@@ -522,8 +610,8 @@ async def test_every_rule_is_applied_again_to_the_read_just_before_a_retype(
 async def test_a_failed_read_back_after_filing_still_reports_the_changes(
     writer: DocumentService, writer_fake: FakePaperless
 ) -> None:
-    # Read 1 is the check; read 2 is the read-back after every write landed.
-    writer_fake.fail_detail_reads = (500, 2)
+    # Read 1 is the check, 2 and 3 confirm the two changes, 4 is the read-back.
+    writer_fake.fail_detail_reads = (500, 4)
     with pytest.raises(PartialWrite) as caught:
         await writer.file_document(21, correspondent="Acme Health")
     assert [c["field"] for c in caught.value.applied] == ["correspondent", "tags"]
