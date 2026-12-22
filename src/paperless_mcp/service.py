@@ -1143,16 +1143,18 @@ class DocumentService:
         while True:
             try:
                 doc = await self._read_for_write(document_id, CONFIRM_FIELDS)
+                if landed(doc):
+                    return
             except DocumentNotFound:
                 raise PaperlessUnconfirmed(
                     "the document is no longer there to confirm the change on."
                 ) from None
-            if landed(doc):
-                return
+            except PaperlessError:
+                pass  # one failed read says nothing about the change; read again
             if self._clock() >= deadline:
                 raise PaperlessUnconfirmed(
-                    f"Paperless accepted the {method} change but had not made it after "
-                    f"{CONFIRM_SECONDS:.0f} seconds. It may still make it."
+                    f"Paperless accepted the {method} change, but it could not be seen on the "
+                    f"document within {CONFIRM_SECONDS:.0f} seconds. It may still be made."
                 )
             await self._sleep(CONFIRM_INTERVAL)
 
@@ -1312,7 +1314,12 @@ class DocumentService:
             f"{head} Paperless now holds document type "
             f"{taxonomy.document_types.get(doc_type) if doc_type else 'none'}, correspondent "
             f"{_correspondent_name(taxonomy, now.get('correspondent')) or 'none'} and tags "
-            f"{', '.join(tags) or 'none'}. Filing it again is safe."
+            f"{', '.join(tags) or 'none'}. "
+            + (
+                "Check it again in a few minutes before filing it again."
+                if isinstance(error, PaperlessUnconfirmed)
+                else "Filing it again is safe."
+            )
         )
 
     # @spec DACC-WR-001, DACC-WR-004, DACC-WR-005, DACC-WR-012, DACC-WR-013, DACC-WR-019

@@ -444,8 +444,31 @@ async def test_a_change_that_never_shows_stops_the_call_and_is_not_recorded(
     assert methods(writer_fake) == ["set_document_type"]
     assert notes_by(writer_fake, 20, "claude-writer") == []
     assert caught.value.applied == []
-    assert "may still make it" in str(caught.value)
+    assert "may still be made" in str(caught.value)
+    assert "again is safe" not in str(caught.value)
     assert writer_fake.document(20)["tags"] == [INBOX]
+
+
+# @spec DACC-WR-042
+async def test_one_failed_confirming_read_does_not_stop_the_call(
+    writer: DocumentService, writer_fake: FakePaperless
+) -> None:
+    Waits(writer)
+
+    def recover(doc_id: int, reads: int) -> None:
+        # Read 2, the first after the correspondent change, fails; read 3 works.
+        writer_fake.fail_detail_reads = (500, 2) if reads == 1 else None
+
+    writer_fake.after_detail_read = recover
+    sleep = writer._sleep
+
+    async def clear(seconds: float) -> None:
+        writer_fake.fail_detail_reads = None
+        await sleep(seconds)
+
+    writer._sleep = clear
+    result = await writer.file_document(21, correspondent="Acme Health")
+    assert result["document"]["tags"] == ["claude-filed"]
 
 
 # @spec DACC-WR-043
